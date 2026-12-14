@@ -15,6 +15,8 @@
     <string name="takeover_kind_choose">需要你选</string>
     <string name="takeover_kind_other">其他</string>
     <string name="tool_hand_to_user">交给你处理</string>
+    <string name="tool_take_user_app">接过当前 App</string>
+    <string name="tool_present_to_user">放回你的屏幕</string>
     <string name="agent_screen_setting">在后台屏操作 App</string>
     <string name="agent_screen_setting_desc">有 Shizuku 时，智能体在看不见的后台屏上打开和操作 App，不占用你的屏幕</string>
     <string name="agent_preview_working">智能体正在后台屏操作</string>

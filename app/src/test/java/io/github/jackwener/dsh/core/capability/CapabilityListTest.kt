@@ -73,7 +73,7 @@ class CapabilityListTest {
     companion object {
         /** rule_create (the RuleSpec reference) is the largest at ~2.1k characters. */
         const val PER_TOOL = 2_200
-        /** All ~67 tools, as JSON (descriptions are most of it): ~40k characters ≈ 11k tokens. */
-        const val TOTAL = 42_000
+        /** All ~69 tools, as JSON (descriptions are most of it): ~43k characters ≈ 11.5k tokens. */
+        const val TOTAL = 44_000
     }
 }

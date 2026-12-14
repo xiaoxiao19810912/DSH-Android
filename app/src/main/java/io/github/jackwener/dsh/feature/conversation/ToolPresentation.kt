@@ -87,6 +87,8 @@ object ToolPresentation {
         "media_control" -> ToolInfo(R.drawable.dsw_play_outline, R.string.tool_media, Activity.Media, BodyKind.Gesture)
         "rule_create", "rule_list", "rule_update", "rule_delete" -> ToolInfo(R.drawable.dsw_clock_outline, titleOf(name), Activity.Rules, BodyKind.InOut)
         "hand_to_user" -> ToolInfo(R.drawable.dsw_user_outline, R.string.tool_hand_to_user, Activity.Other, BodyKind.Text)
+        "take_user_app" -> ToolInfo(R.drawable.dsw_apps_add_outline, R.string.tool_take_user_app, Activity.Apps, BodyKind.Text)
+        "present_to_user" -> ToolInfo(R.drawable.dsw_logout_outline, R.string.tool_present_to_user, Activity.Apps, BodyKind.Text)
         "schedule_create", "schedule_update", "schedule_delete", "schedule_list" -> ToolInfo(R.drawable.dsw_clock_outline, R.string.tool_schedule, Activity.Rules, BodyKind.InOut)
         "skill" -> ToolInfo(R.drawable.dsw_skill_outline, R.string.tool_skill, Activity.Other, BodyKind.InOut)
         // Deferred tool loading (engine plugin-mode, issue #36): activates tool definitions on demand.
@@ -110,6 +112,8 @@ object ToolPresentation {
         "app_open_link" -> R.string.tool_app_open_link
         "app_send_intent" -> R.string.tool_app_send_intent
         "share_to_app" -> R.string.tool_share
+        "take_user_app" -> R.string.tool_take_user_app
+        "present_to_user" -> R.string.tool_present_to_user
         "sound_mode" -> R.string.tool_sound_mode
         "volume_set" -> R.string.tool_volume
         "dnd_set" -> R.string.tool_dnd

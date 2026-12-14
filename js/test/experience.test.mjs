@@ -13,7 +13,8 @@ test('trace lines keep steps and effects, not typed text or screen contents', ()
   assert.equal(traceLine('screen_read', {}, text('-- screen --\n消息 张三')), 'screen_read() → ok')
   assert.equal(traceLine('screen_tap', { node: 'e3' }, { isError: true, content: [], error: { message: 'No element e3', info: { code: 'invalid_args' } } }),
     'screen_tap(e3) → error invalid_args: No element e3')
-  assert.ok(traced('screen_tap') && traced('app_launch') && traced('hand_to_user') && !traced('bash') && !traced('sms_read'))
+  assert.ok(traced('screen_tap') && traced('app_launch') && traced('hand_to_user') && traced('take_user_app') && traced('present_to_user'))
+  assert.ok(!traced('bash') && !traced('sms_read'))
 })
 
 test('the trace keeps the newest lines within the limit', () => {

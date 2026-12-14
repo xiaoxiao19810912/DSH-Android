@@ -363,6 +363,36 @@ class ScreenTools @Inject constructor(
     }
 
     override val tools = listOf(
+        object : Tool("take_user_app", ToolGroup.Screen, Risk.write, true,
+            "Take over the app the user is currently looking at on their own screen: move its existing window onto this conversation's " +
+                "agent screen, on the same page, instead of opening a new copy. Use it only when the user asks to continue with or work on " +
+                "the app they are using. If Android refuses the move, the app is opened fresh on the agent screen and the result says the page " +
+                "may not be preserved. When the task is done, ask the user whether to put it back; if they say yes, call present_to_user.", {}) {
+            override suspend fun invoke(args: JsonObject, call: CallContext): ToolResult = when (val r = agent.takeUserApp(call.sessionId)) {
+                is AgentScreen.TakeUserAppResult.Moved -> ToolResult.text(
+                    "Took over ${agent.label(r.task.packageName)} (${r.task.packageName}) from the user's screen, on the page they had open. " +
+                        "When done, ask the user whether to put it back on their screen; if yes, call present_to_user."
+                )
+                is AgentScreen.TakeUserAppResult.Relaunched -> ToolResult.text(
+                    "Could not take over the user's own window, so ${agent.label(r.packageName)} (${r.packageName}) was opened fresh on the agent screen; " +
+                        "it may not be on the page the user was on. Tell the user this. When done, ask whether to put it back on their screen; " +
+                        "if yes, call present_to_user."
+                )
+                is AgentScreen.TakeUserAppResult.Failed -> ToolResult.error(r.code, r.message)
+            }
+        },
+        object : Tool("present_to_user", ToolGroup.Screen, Risk.write, true,
+            "Move the app currently on this conversation's agent screen back to the user's own screen, in front, keeping the same task and " +
+                "page (do not reopen it). Use it when the user wants the app back or after they agree to take it. " +
+                "Further screen actions on it then need app_launch or take_user_app again.", {}) {
+            override suspend fun invoke(args: JsonObject, call: CallContext): ToolResult = when (val r = agent.presentToUser(call.sessionId)) {
+                is AgentScreen.PresentResult.Moved -> ToolResult.text(
+                    "${agent.label(r.task.packageName)} (${r.task.packageName}) is now in front on the user's screen. " +
+                        "Further screen actions need app_launch or take_user_app again."
+                )
+                is AgentScreen.PresentResult.Failed -> ToolResult.error(r.code, r.message)
+            }
+        },
         object : ScreenTool("screen_read", Risk.read, true,
             "Read what is on screen as a list of UI elements: [e12] Type \"text\" #resource-id {flags} @x,y (center, in screen pixels). " +
                 "Ids stay the same across reads while the element is unchanged; use them with screen_tap/screen_type/screen_scroll. " +

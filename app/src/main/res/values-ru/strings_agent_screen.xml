@@ -16,6 +16,8 @@
     <string name="takeover_kind_choose">Нужно выбрать</string>
     <string name="takeover_kind_other">Другое</string>
     <string name="tool_hand_to_user">Передать тебе</string>
+    <string name="tool_take_user_app">Перехватить текущее приложение</string>
+    <string name="tool_present_to_user">Вернуть на ваш экран</string>
     <string name="agent_screen_setting">Работать с приложениями на фоновом экране</string>
     <string name="agent_screen_setting_desc">С Shizuku агент открывает приложения и работает с ними на невидимом фоновом экране, не занимая твой экран</string>
     <string name="agent_preview_working">Агент работает на фоновом экране</string>

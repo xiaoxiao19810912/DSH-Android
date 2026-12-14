@@ -15,6 +15,8 @@
     <string name="takeover_kind_choose">Your choice</string>
     <string name="takeover_kind_other">Other</string>
     <string name="tool_hand_to_user">Hand to you</string>
+    <string name="tool_take_user_app">Take over current app</string>
+    <string name="tool_present_to_user">Hand app back</string>
     <string name="agent_screen_setting">Operate apps on the agent screen</string>
     <string name="agent_screen_setting_desc">With Shizuku, the agent opens and operates apps on an invisible screen of its own and leaves yours alone</string>
     <string name="agent_preview_working">The agent is working on its own screen</string>

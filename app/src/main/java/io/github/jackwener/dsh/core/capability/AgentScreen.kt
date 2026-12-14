@@ -1,6 +1,8 @@
 package io.github.jackwener.dsh.core.capability
 
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.SystemClock
@@ -57,6 +59,17 @@ data class TaskRow(val taskId: Int, val displayId: Int, val packageName: String,
         /** "Open with…" / share pickers: left on the main screen for the user to choose. */
         fun isChooser(t: TaskRow) = t.packageName == "android" || "intentresolver" in t.packageName ||
             "Resolver" in t.topActivity || "Chooser" in t.topActivity
+
+        /**
+         * The ordinary app the user is looking at on the main screen (Mika's "current user app").
+         * Tasks are reported most recent first, so only the first main-display row counts: if that
+         * is the launcher or a system page, there is no user app to take over even when an older
+         * app task is still below it.
+         */
+        fun topUserTask(rows: List<TaskRow>, excluded: Set<String>): TaskRow? {
+            val top = rows.firstOrNull { it.displayId == Display.DEFAULT_DISPLAY } ?: return null
+            return top.takeIf { it.standard && it.packageName.isNotEmpty() && it.packageName !in excluded && !isChooser(it) }
+        }
     }
 }
 
@@ -88,6 +101,12 @@ class AgentScreen @Inject constructor(
         val muted: MutableSet<String> = ConcurrentHashMap.newKeySet()
         /** The task given to the user (hand_to_user / 我来接管), while it is on the main screen. */
         @Volatile var handedOver: TaskRow? = null
+        /**
+         * Tasks that were moved here from the user's own screen by take_user_app.
+         * They are still the user's tasks: release tries to move them back instead of
+         * destroying them with the display, and present_to_user clears them one by one.
+         */
+        val fromUser: MutableSet<Int> = ConcurrentHashMap.newKeySet()
         /** The user took the app over from the preview; agent-screen actions stop until they speak. */
         @Volatile var userTookOver = false
     }
@@ -261,7 +280,22 @@ class AgentScreen @Inject constructor(
     }
 
     suspend fun release(sessionId: String) {
-        val s = slots.remove(key(sessionId)) ?: return
+        val s = slots[key(sessionId)] ?: return
+        // Handing the user's own tasks back is part of releasing their screen. If Android
+        // refuses, keep the display (and retry on the next tick) rather than destroying content.
+        if (s.fromUser.isNotEmpty()) {
+            val rows = tasks()
+            val onAgent = rows.filter { it.displayId == s.displayId && it.taskId in s.fromUser }
+            for (t in onAgent) {
+                if (!move(t.taskId, Display.DEFAULT_DISPLAY)) {
+                    Log.w(TAG, "release postponed: could not return ${t.packageName} to the user's screen")
+                    return
+                }
+                s.fromUser.remove(t.taskId)
+                unmute(s, t.packageName)
+            }
+        }
+        if (!slots.remove(key(sessionId), s)) return
         publish()
         s.muted.toList().forEach { unmute(s, it) }
         runCatching { withContext(Dispatchers.IO) { shizuku.service().releaseDisplay(s.displayId) } }.onFailure { Log.w(TAG, "release failed", it) }
@@ -335,7 +369,11 @@ class AgentScreen @Inject constructor(
     }
 
     /** The task stays with the user (我自己做完了): forget it without moving. */
-    fun leaveWithUser(sessionId: String) { slots[key(sessionId)]?.handedOver = null }
+    fun leaveWithUser(sessionId: String) {
+        val s = slots[key(sessionId)] ?: return
+        s.handedOver?.let { s.fromUser.remove(it.taskId) }
+        s.handedOver = null
+    }
 
     fun userTookOver(sessionId: String) = slots[key(sessionId)]?.userTookOver == true
 
@@ -344,6 +382,93 @@ class AgentScreen @Inject constructor(
         val s = slots[key(sessionId)] ?: return
         if (s.userTookOver) s.handedOver = null
         s.userTookOver = false
+    }
+
+    /** Result of taking the user's current app into this conversation's agent screen. */
+    sealed interface TakeUserAppResult {
+        data class Moved(val task: TaskRow) : TakeUserAppResult
+        data class Relaunched(val packageName: String) : TakeUserAppResult
+        data class Failed(val code: String, val message: String) : TakeUserAppResult
+    }
+
+    /** Result of moving the agent screen's current app back to the user's own screen. */
+    sealed interface PresentResult {
+        data class Moved(val task: TaskRow) : PresentResult
+        data class Failed(val code: String, val message: String) : PresentResult
+    }
+
+    /**
+     * Mika's `phone_take_user_app`: move the task the user is looking at (same window, same page)
+     * onto the conversation's agent screen. When Android refuses the move, open the same app
+     * fresh on the agent screen just like Mika does, and say that the page may not be preserved.
+     */
+    suspend fun takeUserApp(sessionId: String): TakeUserAppResult {
+        val target = target(sessionId, null, create = true)
+        if (!target.agent) {
+            val message = target.off ?: target.note ?: unavailableReason() ?: "The agent screen is not available."
+            return TakeUserAppResult.Failed(if (target.off != null) "agent_display_off" else "agent_display_unavailable", message)
+        }
+        val s = slots[key(sessionId)] ?: return TakeUserAppResult.Failed("agent_display_unavailable", "The agent screen went away before the app could be moved.")
+        val top = TaskRow.topUserTask(tasks(), excludedFromTake()) ?: return TakeUserAppResult.Failed("no_user_app",
+            "The user's screen shows no ordinary app right now (home screen, DSH itself, or a system page). Ask which app they mean, then open it with app_launch.")
+        if (move(top.taskId, s.displayId)) {
+            s.fromUser += top.taskId
+            s.lastUsed = SystemClock.elapsedRealtime()
+            mute(sessionId, top.packageName)
+            return TakeUserAppResult.Moved(top)
+        }
+        // Fallback from Mika's UserAppHandoff.adopt: open the same package fresh on the
+        // agent screen, with a warning that the page the user was on may not be preserved.
+        val launched = launchFreshOnAgent(s.displayId, top.packageName)
+        if (!launched) return TakeUserAppResult.Failed("take_failed",
+            "Android did not move ${label(top.packageName)} (${top.packageName}) to the agent screen, and opening it there also failed. " +
+                "It is still on the user's screen; tell them, or work on it with screen: \"main\".")
+        s.lastUsed = SystemClock.elapsedRealtime()
+        mute(sessionId, top.packageName)
+        return TakeUserAppResult.Relaunched(top.packageName)
+    }
+
+    /**
+     * Mika's `phone_present_to_user`: move the task currently on the agent screen back to the
+     * user's main screen, keeping the task and its page, and give its sound back.
+     */
+    suspend fun presentToUser(sessionId: String): PresentResult {
+        val s = slots[key(sessionId)] ?: return PresentResult.Failed("nothing_to_present", "This conversation has no agent screen, so there is no app to hand back.")
+        val top = tasks().firstOrNull { it.displayId == s.displayId && it.standard && it.packageName.isNotEmpty() && !TaskRow.isChooser(it) }
+            ?: return PresentResult.Failed("nothing_to_present", "No ordinary app is open on the agent screen to hand to the user.")
+        if (!move(top.taskId, Display.DEFAULT_DISPLAY)) return PresentResult.Failed("present_failed",
+            "Android did not move ${label(top.packageName)} (${top.packageName}) to the user's screen; it is still on the agent screen. " +
+                "Tell the user to open it from recent apps, or ask before trying again.")
+        s.fromUser.remove(top.taskId)
+        if (s.handedOver?.taskId == top.taskId) s.handedOver = null
+        s.lastUsed = SystemClock.elapsedRealtime()
+        unmute(s, top.packageName)
+        return PresentResult.Moved(top)
+    }
+
+    /** Packages that must never be mistaken for "the app the user is working in". */
+    private fun excludedFromTake(): Set<String> = setOfNotNull(
+        context.packageName, SYSTEM_UI, "android", "intentresolver",
+        @Suppress("DEPRECATION") context.packageManager.resolveActivity(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY
+        )?.activityInfo?.packageName,
+    )
+
+    /** Open [pkg] on [displayId] when its task could not be adopted (Mika's fallback path). */
+    private suspend fun launchFreshOnAgent(displayId: Int, pkg: String): Boolean {
+        val component = context.packageManager.getLaunchIntentForPackage(pkg)?.component ?: return false
+        val r = runCatching {
+            withContext(Dispatchers.IO) { shizuku.exec("am start --display $displayId -n ${component.flattenToShortString()}", 15_000) }
+        }.getOrNull() ?: return false
+        if (r.code != 0 || r.output.contains("Error") || (r.output.contains("Status:") && !r.output.contains("Status: ok"))) return false
+        // Confirm the package actually reached the agent screen; am start can exit 0 without starting anything.
+        return runCatching {
+            repeat(20) {
+                if (tasks().any { it.displayId == displayId && it.packageName == pkg }) return@runCatching true
+                delay(150)
+            }
+            false
+        }.getOrDefault(false)
     }
 
     /** Main-screen state before an agent-screen action, for [pullBack]. */

@@ -47,6 +47,17 @@ test('picker guidance only when screen_set_wheel is registered', () => {
   assert.ok(!screenSection([screen]).includes('screen_set_wheel'))
 })
 
+test('hand-off guidance only when both take_user_app and present_to_user are registered', () => {
+  const take = { name: 'take_user_app', group: 'screen', risk: 'write', needsUnlock: true }
+  const present = { name: 'present_to_user', group: 'screen', risk: 'write', needsUnlock: true }
+  const withHandoff = screenSection([screen, take, present])
+  assert.ok(withHandoff.includes('take_user_app') && withHandoff.includes('present_to_user'))
+  assert.ok(withHandoff.includes('same window') && withHandoff.includes('page may not be preserved'))
+  assert.ok(!screenSection([screen, take]).includes('take_user_app'))
+  assert.ok(!screenSection([screen, present]).includes('present_to_user'))
+  assert.ok(withHandoff.endsWith('\n\n'))
+})
+
 test('long tasks: no "next round" claims, progress kept with todo_write (#37)', () => {
   const text = systemPromptSection('zh-CN', [screen])
   for (const s of ['keep calling tools until the task is done', 'there is no automatic next round', 'todo_write', 'does not repeat actions', 'what remains'])
