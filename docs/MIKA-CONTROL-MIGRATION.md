@@ -144,7 +144,8 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - **PiP 验收**（`验收截图-2026-12-15-PiP仿真机/说明.md`）：预览区拖动整窗、收起/展开、手柄缩放 156→211.89dp、放大/还原、`force-stop` 重启后记忆 212dp、Manual 蓝色接管/输入区、Manual 预览滑动不移动窗口、标题栏仍可拖；
 - **`app_launch(screen=main)` 拒绝验收（`bdae032`）**：仿真机先 `open settings on virtual screen`（Settings 在 dsh-agent、PiP 正常），再发 `open settings on main screen`（mock 调 `app_launch {"screen":"main"}`）；工具返回 `Error: [app_on_agent_screen] ...`，主屏仍是 DSH、Settings 仍在虚拟屏，无全屏/旋转；证据 `验收截图-2026-12-15-LaunchGuard仿真机/`。
 - **相机主路径（仿真机已验证）**：Camera2 在虚拟屏打开，Manual 推进引导/定位权限，允许后预览正常、快门生成 JPEG 到 `/sdcard/DCIM/Camera`；证据 `验收截图-2026-12-15-Camera仿真机/`。录像/麦克风/真机未验。
-- **跨会话所有权验收（`0073a77`）**：仿真机会话 A 打开 Settings（agent display 7），新会话 B 再 `open settings on virtual screen` → 返回 `Error: [app_on_other_agent_screen] ...`，`dsh-agent` 仍只有 1 个、B 未新建空屏；证据 `验收截图-2026-12-15-Ownership仿真机/`。**该截图来自旧 engine 的 Ownership 包**；当前 `EngineHardline` 包已启动验证（新 engine 可正常开机/首页），hardline 在 app 内未单独做端到端（JS 单测 112 通过、engine 内容已核对）。
+- **跨会话所有权验收（`0073a77`）**：仿真机会话 A 打开 Settings（agent display 7），新会话 B 再 `open settings on virtual screen` → 返回 `Error: [app_on_other_agent_screen] ...`，`dsh-agent` 仍只有 1 个、B 未新建空屏；证据 `验收截图-2026-12-15-Ownership仿真机/`。**该截图来自旧 engine 的 Ownership 包**；当前 `EngineHardline` 包已启动验证（新 engine 正常开机/首页），并完成 **hardline app 内端到端**（见下）。
+- **Hardline app 内端到端（2026-12-15 06:44）**：新会话 `move task to main display` → mock 加载 `system` 工具后调 `adb_shell {"command":"am start --display 0 -n com.android.settings/.Settings"}` → DSH 返回 `Error: HARDLINE_BLOCKED (rule: display-move): ...`，命令未执行、无新增 display、主屏/任务未变；证据 `验收截图-2026-12-15-Hardline仿真机/`。仅此一路径在 app 内验证；`am display move-*`/`am task` 由同一规则 + JS 单测覆盖，非 `am` 搬屏路径未穷尽。
 - 仿真机不能复现 HyperOS 后台启动/overlay alpha/语音/相机/真实模型；真实模型需 Key；虚拟屏 `screencap -d` 不可用。详见 `分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`。
 
 ## 变更文件速查
