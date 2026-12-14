@@ -124,7 +124,12 @@ object PermissionCatalog {
     /** Whether DSH's accessibility service is listed as enabled (it may still be connecting). */
     fun a11yEnabled(c: Context): Boolean {
         val flat = Settings.Secure.getString(c.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
-        return flat.contains(ComponentName(c, DshAccessibilityService::class.java).flattenToString())
+        // The Settings app stores the short form (pkg/.service...), while ComponentName.flattenToString()
+        // chooses a form based on the caller's package comparison; compare package+class semantically.
+        return flat.split(':').any { entry ->
+            val cn = ComponentName.unflattenFromString(entry)
+            cn?.packageName == c.packageName && cn.className == DshAccessibilityService::class.java.name
+        }
     }
 
     private fun listenerEnabled(c: Context): Boolean {

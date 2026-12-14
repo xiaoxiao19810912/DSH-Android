@@ -1,5 +1,7 @@
 package io.github.jackwener.dsh.core.platform;
 
+import android.view.Surface;
+
 /** Runs inside Shizuku's shell-uid user service process. */
 interface IShellService {
     void destroy() = 16777114;
@@ -43,4 +45,10 @@ interface IShellService {
     String fsDelete(String path) = 16;
     /** Matching file rows (sorted, at most limit), then "#total N" and optionally "#note …". */
     String fsSearch(String dir, String nameGlob, String content, boolean regex, int limit, String sort) = 17;
+    /**
+     * Like createDisplay, but renders into the caller's Surface (the app's ImageReader) instead of
+     * a shell-owned ImageReader. Added at the end with an explicit id so an older shell process
+     * simply rejects this transaction and AgentScreen can fall back to createDisplay.
+     */
+    int createDisplayWithSurface(in Surface surface, int width, int height, int dpi) = 21;
 }

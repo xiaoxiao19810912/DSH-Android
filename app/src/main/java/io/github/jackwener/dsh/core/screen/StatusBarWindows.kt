@@ -8,11 +8,16 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.os.BatteryManager
+import android.os.Handler
+import android.os.Looper
 import android.text.format.DateFormat
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import java.util.Date
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * A real status-bar window on a DSH virtual display, adapted from Mika-dev's
@@ -95,7 +100,17 @@ internal class StatusBarWindow(private val wm: WindowManager, private val view: 
     fun remove() {
         if (removed) return
         removed = true
-        runCatching { wm.removeViewImmediate(view) }
+        // Added from the main thread; removing from a worker (release/recreate) must also run there.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runCatching { wm.removeViewImmediate(view) }
+        } else {
+            val done = CountDownLatch(1)
+            Handler(Looper.getMainLooper()).post {
+                runCatching { wm.removeViewImmediate(view) }
+                done.countDown()
+            }
+            runCatching { done.await(1, TimeUnit.SECONDS) }
+        }
     }
 }
 
@@ -106,6 +121,12 @@ internal object StatusBarWindows {
      */
     fun attach(context: Context, displayId: Int, screenWidth: Int, screenHeight: Int): StatusBarWindow? =
         runCatching {
+            // View creation/addView need the main Looper (otherwise "Can't create handler"). The
+            // shell helper process can't add app windows at all; this must stay in the app process.
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                Log.w(TAG, "attach(display $displayId) called off the main thread")
+                return@runCatching null
+            }
             val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
             val display = dm.getDisplay(displayId) ?: return@runCatching null
             val displayContext = context.createDisplayContext(display)
@@ -130,5 +151,7 @@ internal object StatusBarWindows {
             }
             wm.addView(view, params)
             StatusBarWindow(wm, view)
-        }.getOrNull()
+        }.onFailure { Log.w(TAG, "status bar attach failed on display $displayId", it) }.getOrNull()
+
+    private const val TAG = "StatusBarWindows"
 }

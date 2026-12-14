@@ -14,6 +14,7 @@ import android.os.PowerManager
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.Display
+import android.view.Surface
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -25,7 +26,7 @@ import kotlin.system.exitProcess
  * task moves across displays). Hidden APIs are called through reflection and fail soft.
  */
 class ShellUserService : IShellService.Stub() {
-    private class Screen(val display: VirtualDisplay, val reader: ImageReader, val flags: Int) {
+    private class Screen(val display: VirtualDisplay, val reader: ImageReader?, val flags: Int) {
         /** The last frame read: ImageReader only hands out a frame once, and a still screen sends no new ones. */
         var last: Bitmap? = null
         /** Keeps the display's own power group on (see [keepAwake]); null when the display shares the user's group. */
@@ -45,7 +46,7 @@ class ShellUserService : IShellService.Stub() {
 
     override fun destroy() {
         runCatching { muted.restoreAll(::appops) }
-        synchronized(displays) { displays.values.forEach { it.awake?.release(); it.display.release(); it.reader.close() } }
+        synchronized(displays) { displays.values.forEach { it.awake?.release(); it.display.release(); it.reader?.close() } }
         exitProcess(0)
     }
 
@@ -74,19 +75,27 @@ class ShellUserService : IShellService.Stub() {
     @Volatile private var displayError: String? = null
 
     @SuppressLint("WrongConstant")
-    override fun createDisplay(width: Int, height: Int, dpi: Int): Int {
+    override fun createDisplay(width: Int, height: Int, dpi: Int): Int = create(width, height, dpi, null)
+
+    override fun createDisplayWithSurface(surface: Surface, width: Int, height: Int, dpi: Int): Int =
+        create(width, height, dpi, surface)
+
+    private fun create(width: Int, height: Int, dpi: Int, provided: Surface?): Int {
         val failures = ArrayList<String>()
+        var reader: ImageReader? = null
+        var keepReader = false
         try {
             if (Looper.myLooper() == null) Looper.prepare()
             val dm = shellContext.getSystemService(DisplayManager::class.java) ?: error("no DisplayManager")
-            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            reader = if (provided == null) ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2) else null
+            val surface = provided ?: reader!!.surface
             // Newest flag set first; an older or stricter build that rejects it gets the previous one.
             val denied = trustedDenial.reason()
             if (denied != null) failures += "trusted flag sets skipped ($denied)"
             var skipTrusted = denied != null
             for (flags in DisplayTiers.tiers(Build.VERSION.SDK_INT, skipTrusted)) {
                 if (skipTrusted && DisplayTiers.trusted(flags)) continue
-                val vd = try { dm.createVirtualDisplay("dsh-agent", width, height, dpi, reader.surface, flags) } catch (t: Throwable) {
+                val vd = try { dm.createVirtualDisplay("dsh-agent", width, height, dpi, surface, flags) } catch (t: Throwable) {
                     Log.w(TAG, "createVirtualDisplay(flags=0x${flags.toString(16)}) failed", t)
                     val why = ShellIdentity.describe(t)
                     failures += "flags 0x${flags.toString(16)}: $why"
@@ -103,12 +112,15 @@ class ShellUserService : IShellService.Stub() {
                 if (DisplayTiers.trusted(flags)) setImePolicy(id)
                 if (!DisplayTiers.trusted(flags)) Log.i(TAG, "agent display $id is untrusted (flags 0x${flags.toString(16)}): ${failures.joinToString("; ")}")
                 displayError = null
+                keepReader = true
                 return id
             }
-            reader.close()
         } catch (t: Throwable) {
             Log.w(TAG, "createDisplay failed", t)
             failures += ShellIdentity.describe(t)
+        } finally {
+            // A provided Surface belongs to the app's ImageReader; only a shell-owned one is ours to close.
+            if (!keepReader) reader?.close()
         }
         displayError = DisplayFailure.summary(failures)
         return -1
@@ -156,7 +168,7 @@ class ShellUserService : IShellService.Stub() {
     override fun releaseDisplay(displayId: Int) {
         val s = synchronized(displays) { displays.remove(displayId) } ?: return
         synchronized(s) {
-            s.awake?.release(); s.display.release(); s.reader.close()
+            s.awake?.release(); s.display.release(); s.reader?.close()
             s.last?.let { b -> synchronized(b) { b.recycle() } }
         }
     }
@@ -189,7 +201,8 @@ class ShellUserService : IShellService.Stub() {
     private fun frame(displayId: Int): Bitmap? {
         val s = synchronized(displays) { displays[displayId] } ?: return null
         synchronized(s) {
-            val image = runCatching { s.reader.acquireLatestImage() }.getOrNull() ?: return s.last
+            val reader = s.reader ?: return null
+            val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return s.last
             image.use {
                 val plane = it.planes[0]
                 val padding = plane.rowStride - plane.pixelStride * it.width

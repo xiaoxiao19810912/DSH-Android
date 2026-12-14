@@ -13,6 +13,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.jackwener.dsh.core.data.SettingsRepository
 import io.github.jackwener.dsh.core.platform.DisplayTiers
 import io.github.jackwener.dsh.core.platform.ShizukuShell
+import io.github.jackwener.dsh.core.screen.AgentDisplay
 import io.github.jackwener.dsh.core.screen.StatusBarWindow
 import io.github.jackwener.dsh.core.screen.StatusBarWindows
 import io.github.jackwener.dsh.service.DshAccessibilityService
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -114,6 +116,8 @@ class AgentScreen @Inject constructor(
         @Volatile var userTookOver = false
         /** The real status-bar window owned by this display (Mika-dev); removed before the display. */
         @Volatile var statusBar: StatusBarWindow? = null
+        /** App-process frame source when this display was created with our Surface; null on the shell-JPEG fallback. */
+        @Volatile var agentDisplay: AgentDisplay? = null
     }
 
     private val slots = ConcurrentHashMap<String, Slot>()
@@ -164,7 +168,10 @@ class AgentScreen @Inject constructor(
         val k = key(sessionId)
         val s = slots[k] ?: return null
         if (alive(s.displayId)) return s.displayId
-        slots.remove(k, s); publish()
+        s.statusBar?.remove()
+        s.agentDisplay?.release()
+        slots.remove(k, s)
+        publish()
         return null
     }
 
@@ -187,35 +194,62 @@ class AgentScreen @Inject constructor(
 
     private suspend fun ensure(sessionId: String): Int? = mutex.withLock {
         current(sessionId)?.let { return it }
-        val id = create() ?: return null
-        val s = Slot(id, flagsOf(id))
+        val created = create() ?: return null
+        val s = Slot(created.id, flagsOf(created.id))
+        s.agentDisplay = created.display
         slots[key(sessionId)] = s
-        s.statusBar = attachStatusBar(id)
+        s.statusBar = attachStatusBar(created.id)
         publish()
-        id
+        created.id
     }
 
-    /** A new agent display the size of the main screen (caller holds [mutex]), or null with [lastCreateError] set. */
-    private suspend fun create(): Int? {
+    /** The display and, when the app's Surface was accepted, its frame source. */
+    private class Created(val id: Int, val display: AgentDisplay?)
+
+    /**
+     * A new agent display the size of the main screen (caller holds [mutex]), or null with
+     * [lastCreateError] set. Prefer a display rendering into our ImageReader; an old Shizuku
+     * process, or a Surface refusal, falls back to the shell's own reader.
+     */
+    private suspend fun create(): Created? {
         val m = DisplayMetrics().also {
             @Suppress("DEPRECATION") context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(it)
         }
+        val local = runCatching { AgentDisplay(m.widthPixels, m.heightPixels) }.getOrNull()
         val created = runCatching {
             withContext(Dispatchers.IO) {
                 val svc = shizuku.service()
-                val id = svc.createDisplay(m.widthPixels, m.heightPixels, m.densityDpi)
+                var usedLocal = local != null
+                var id = if (usedLocal) {
+                    try {
+                        svc.createDisplayWithSurface(local!!.surface, m.widthPixels, m.heightPixels, m.densityDpi)
+                    } catch (t: Throwable) {
+                        // An older shell process does not know transaction 21: use its own ImageReader.
+                        Log.i(TAG, "createDisplayWithSurface unavailable; using shell frames", t)
+                        usedLocal = false
+                        svc.createDisplay(m.widthPixels, m.heightPixels, m.densityDpi)
+                    }
+                } else svc.createDisplay(m.widthPixels, m.heightPixels, m.densityDpi)
+                if (usedLocal && id < 0) {
+                    // The Surface path failed (not an AIDL mismatch): keep the old path working.
+                    usedLocal = false
+                    id = svc.createDisplay(m.widthPixels, m.heightPixels, m.densityDpi)
+                }
                 // An older service process (before lastDisplayError) answers without a reason.
-                id to if (id < 0) runCatching { svc.lastDisplayError() }.getOrNull() else null
+                Triple(id, usedLocal, if (id < 0) runCatching { svc.lastDisplayError() }.getOrNull() else null)
             }
         }.onFailure { Log.w(TAG, "createDisplay failed", it) }
         val id = created.getOrNull()?.first?.takeIf { it >= 0 }
         if (id == null) {
-            lastCreateError = createFailure(created.getOrNull()?.second, created.exceptionOrNull())
+            local?.release()
+            lastCreateError = createFailure(created.getOrNull()?.third, created.exceptionOrNull())
             Log.w(TAG, "agent screen not created: $lastCreateError")
             return null
         }
+        val keepLocal = created.getOrNull()?.second == true
+        if (!keepLocal) local?.release()
         lastCreateError = null
-        return id
+        return Created(id, local?.takeIf { keepLocal })
     }
 
     /** The flags [displayId] was created with (null: unknown, an older service), noting a degraded screen for diagnostics. */
@@ -257,8 +291,11 @@ class AgentScreen @Inject constructor(
     private suspend fun recreate(s: Slot): ScreenTarget {
         val old = s.displayId
         val carried = carryOver(tasks(), old)
-        val id = create() ?: return ScreenTarget(old, true, off = offMessage(lastCreateError))
+        val created = create() ?: return ScreenTarget(old, true, off = offMessage(lastCreateError))
+        val id = created.id
+        val oldFrames = s.agentDisplay
         s.displayId = id
+        s.agentDisplay = created.display
         s.flags = flagsOf(id)
         s.statusBar?.remove()
         s.statusBar = attachStatusBar(id)
@@ -266,6 +303,7 @@ class AgentScreen @Inject constructor(
         val stuck = carried.filterNot { move(it.taskId, id) }
         // Content left on the old display goes with it (DESTROY_CONTENT_ON_REMOVAL); relaunched below.
         runCatching { withContext(Dispatchers.IO) { shizuku.service().releaseDisplay(old) } }.onFailure { Log.w(TAG, "release failed", it) }
+        oldFrames?.release()
         stuck.map { it.packageName }.distinct().forEach { pkg ->
             val c = runCatching { context.packageManager.getLaunchIntentForPackage(pkg)?.component }.getOrNull() ?: return@forEach
             shizuku.exec("am start --display $id -n ${c.flattenToShortString()}")
@@ -325,6 +363,8 @@ class AgentScreen @Inject constructor(
         publish()
         s.muted.toList().forEach { unmute(s, it) }
         runCatching { withContext(Dispatchers.IO) { shizuku.service().releaseDisplay(s.displayId) } }.onFailure { Log.w(TAG, "release failed", it) }
+        s.agentDisplay?.release()
+        s.agentDisplay = null
     }
 
     private fun publish() = _displays.update { slots.mapValues { it.value.displayId } }
@@ -432,8 +472,8 @@ class AgentScreen @Inject constructor(
         val target = target(sessionId, null, create = true)
         if (target.off != null) return TakeUserAppResult.Failed("agent_display_off", target.off)
         if (!target.agent) {
-            val message = target.off ?: target.note ?: unavailableReason() ?: "The agent screen is not available."
-            return TakeUserAppResult.Failed(if (target.off != null) "agent_display_off" else "agent_display_unavailable", message)
+            val message = target.note ?: unavailableReason() ?: "The agent screen is not available."
+            return TakeUserAppResult.Failed("agent_display_unavailable", message)
         }
         val s = slots[key(sessionId)] ?: return TakeUserAppResult.Failed("agent_display_unavailable", "The agent screen went away before the app could be moved.")
         val top = TaskRow.topUserTask(tasks(), excludedFromTake()) ?: return TakeUserAppResult.Failed("no_user_app",
@@ -541,12 +581,19 @@ class AgentScreen @Inject constructor(
     // ---- frames --------------------------------------------------------------------------------
 
     /** Latest frame as JPEG ([maxWidth] 0 = full size), or null. */
-    suspend fun frame(displayId: Int, maxWidth: Int = 0): ByteArray? =
-        runCatching { withContext(Dispatchers.IO) { shizuku.service().captureDisplay(displayId, maxWidth) } }.getOrNull()
+    suspend fun frame(displayId: Int, maxWidth: Int = 0): ByteArray? {
+        slots.values.firstOrNull { it.displayId == displayId }?.agentDisplay?.let { return it.latestJpeg(maxWidth) }
+        return runCatching { withContext(Dispatchers.IO) { shizuku.service().captureDisplay(displayId, maxWidth) } }.getOrNull()
+    }
 
     /** An app window is there but two frames 300 ms apart are all black: a protected (FLAG_SECURE) page. */
     suspend fun showsProtected(displayId: Int): Boolean {
         if (runCatching { DshAccessibilityService.instance?.snapshot(displayId)?.packageName }.getOrNull() == null) return false
+        slots.values.firstOrNull { it.displayId == displayId }?.agentDisplay?.let { local ->
+            if (!local.isBlack()) return false
+            delay(300)
+            return local.isBlack()
+        }
         suspend fun blank() = runCatching { withContext(Dispatchers.IO) { shizuku.service().frameBlank(displayId) } }.getOrDefault(-1) == 1
         if (!blank()) return false
         delay(300)
@@ -615,9 +662,13 @@ class AgentScreen @Inject constructor(
     }
 
     /** A real window on the agent display so screenshots include the time/battery bar. */
-    private fun attachStatusBar(displayId: Int): StatusBarWindow? {
+    private suspend fun attachStatusBar(displayId: Int): StatusBarWindow? {
         val m = displayMetrics(displayId) ?: return null
-        return StatusBarWindows.attach(context, displayId, m.widthPixels, m.heightPixels)
+        // WindowManager.addView/removeView must run on the main thread; tools call ensure() from a
+        // worker. Mika-dev notes the same constraint (RunPhoneStage.kt: status bar attach on Main).
+        return withContext(Dispatchers.Main.immediate) {
+            StatusBarWindows.attach(context, displayId, m.widthPixels, m.heightPixels)
+        }
     }
 
     internal companion object {
