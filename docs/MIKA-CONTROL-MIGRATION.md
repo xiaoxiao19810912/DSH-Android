@@ -84,7 +84,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - **扇形入口是 DSH 映射版**：仅“状态、问这一屏、说话、打字、新对话、隐藏”，未搬 Mika 的常用任务/收藏、小应用、语音通话、教 Mika、打开 Mika 及入口自定义/排序/拖拽；隐藏会关闭悬浮球设置，需在 DSH 设置重新开启。
 - **无流式多指输入**：用户控制通过无障碍手势或 shell `input -d` 发出点击/拖动；Mika 的 AIDL 流式多指/按压通道未迁入。
 - **无横竖屏/分栏 resize**：DSH 仍按主屏尺寸建固定虚拟屏；Mika 的 `resizeScreen`、两栏调整未迁入（PiP 自身可缩放，虚拟屏分辨率不变）。
-- **相机/麦克风**：采用目标 App 自带的相机/权限界面；DSH 不注入伪造相机画面、不新增 CAMERA 权限。**未实现小窗“权限帮助”按钮**（Shizuku `pm grant` 仅对顶层包、显式点击）；目标 App 缺 `CAMERA`/`RECORD_AUDIO` 时走它自己的权限弹窗；尚未在真机实测虚拟屏内拍照/录音。
+- **相机/麦克风**：采用目标 App 自带的相机/权限界面；DSH 不注入伪造相机画面、不新增 CAMERA 权限。**未实现小窗“权限帮助”按钮**（Shizuku `pm grant` 仅对顶层包、显式点击）；目标 App 缺 `CAMERA`/`RECORD_AUDIO` 时走它自己的权限弹窗。**仿真机已验部分**：Camera2 在 dsh-agent 虚拟屏打开，Manual 触摸把其首次引导推进到自身定位权限弹窗（`验收截图-2026-12-15-Camera仿真机/`）；真实相机预览/拍照/录像/麦克风录音与真机未验。
 - **状态栏**：2026-12-15 起改为镜像主屏真实状态栏（时间、通知、5G/Wi-Fi、电池、充电；自适应深浅图标）。仍不是 SystemUI、无 insets；彩色通知图标单色化、时间最多滞后 5s；DSH 后台时保留旧镜像/回退。
 - **空闲交还残留**：DSH 退后台后 10 分钟，`fromUser` 任务仍会被 `release` 搬回主屏并置前；需后续不置前/确认策略。
 - **跨会话/同包互斥（剩余 P0）**：同一 App/任务仍可被两个会话同时操作（2026-12-15 斗地主 42c+7f15 抢屏），尚无完整任务所有权/仲裁；`app_launch(screen=main)` 的误导结果已在 `bdae032` 修复（改为 `app_on_agent_screen` 拒绝），`adb_shell am start --display` 仍可用（提示词已禁止，但非硬拦截）。
@@ -140,6 +140,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - 建 `dsh-agent` display 2/3（TRUSTED/OWN_DISPLAY_GROUP/OWN_FOCUS），Settings 在虚拟屏，PiP 实时显示，`screen_read`/`screen_tap` 工作；mock-llm 驱动工具链；
 - **PiP 验收**（`验收截图-2026-12-15-PiP仿真机/说明.md`）：预览区拖动整窗、收起/展开、手柄缩放 156→211.89dp、放大/还原、`force-stop` 重启后记忆 212dp、Manual 蓝色接管/输入区、Manual 预览滑动不移动窗口、标题栏仍可拖；
 - **`app_launch(screen=main)` 拒绝验收（`bdae032`）**：仿真机先 `open settings on virtual screen`（Settings 在 dsh-agent、PiP 正常），再发 `open settings on main screen`（mock 调 `app_launch {"screen":"main"}`）；工具返回 `Error: [app_on_agent_screen] ...`，主屏仍是 DSH、Settings 仍在虚拟屏，无全屏/旋转；证据 `验收截图-2026-12-15-LaunchGuard仿真机/`。
+- **相机主路径（部分）**：仿真机 `open camera on virtual screen` → Camera2 在虚拟屏打开（PiP 显示其首次引导）；Manual 蓝色接管后点 NEXT 成功注入，Camera2 弹出自身定位权限弹窗；证据 `验收截图-2026-12-15-Camera仿真机/`。未走完权限/预览/拍照/录制。
 - 仿真机不能复现 HyperOS 后台启动/overlay alpha/语音/相机/真实模型；真实模型需 Key；虚拟屏 `screencap -d` 不可用。详见 `分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`。
 
 ## 变更文件速查
@@ -152,5 +153,5 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - 资源：`dsw_touch_control_outline.xml`、`dsw_keyboard_outline.xml`、`dsw_eye_off_outline.xml`（新）、三语 `strings_agent_screen.xml` / `strings_capsule_arc.xml`
 - 文档/提示：`AGENT-SCREEN-V2.md`、`ARCHITECTURE.md`、`plugin-guard/index.js`、`experience.js`
 - 测试：`UserAppHandoffTest.kt`、`ScreenControlGateTest.kt`、`CapabilityListTest.kt`、`PermissionCatalogTest.kt`、`AgentPipSizingTest.kt`（新）、`AgentPipPrefsTest.kt`（新）、`AgentDisplayRecoveryTest.kt`（补）、JS prompt/experience tests
-- 2026-12-15 报告/证据：`分析-斗地主任务-2026-12-15/分析报告.md`、`分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`、`验收截图-2026-12-15-PiP仿真机/`、`验收截图-2026-12-15-LaunchGuard仿真机/`
+- 2026-12-15 报告/证据：`分析-斗地主任务-2026-12-15/分析报告.md`、`分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`、`验收截图-2026-12-15-PiP仿真机/`、`验收截图-2026-12-15-LaunchGuard仿真机/`、`验收截图-2026-12-15-Camera仿真机/`
 - 2026-12-15 新增：`ActivityLauncher.kt`（`agentTaskOn`/`confirm` on display 0/`app_on_agent_screen`）、`LaunchPolicyTest.kt`、`Tool.kt`/`AppTools.kt`（app_launch 说明）、`plugin-guard/index.js`（display moves/timed apps 护栏）、`js/test/prompt.test.mjs`
