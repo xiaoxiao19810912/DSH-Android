@@ -45,6 +45,17 @@ object AgentStatus {
 
     private fun waiting(s: RowStatus?) = s == RowStatus.Approval || s == RowStatus.Question
 
+    /**
+     * The root conversation that makes a new "Ask about this screen" unsafe right now: one waiting
+     * for the user (approval/question) first, else one running. Null when Ask may take the app.
+     */
+    fun activeAskConflict(status: Map<String, RowStatus>): String? {
+        val roots = roots(status)
+        return roots.entries.firstOrNull { it.value == RowStatus.Approval }?.key
+            ?: roots.entries.firstOrNull { it.value == RowStatus.Question }?.key
+            ?: roots.entries.firstOrNull { it.value == RowStatus.Running }?.key
+    }
+
     /** The conversation the capsule follows: one waiting for the user first, else the running one it already shows. */
     fun focus(status: Map<String, RowStatus>, previous: String?): String? {
         val roots = roots(status)

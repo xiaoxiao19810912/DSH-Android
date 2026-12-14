@@ -13,4 +13,5 @@
     <string name="ball_arc_collapse">收起</string>
     <string name="ball_arc_hide_toast">已隐藏悬浮球，可在 DSH 设置中重新开启</string>
     <string name="ball_arc_ask_no_app">当前屏幕没有可转入虚拟屏的 App（桌面或 DSH 自身）；已打开新对话</string>
+    <string name="ball_arc_ask_busy">有会话正在运行或等待你处理；先停止或处理它，再问这一屏（当前 App 未被移动）</string>
 </resources>

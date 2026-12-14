@@ -584,6 +584,19 @@ class FloatingBallController(
      */
     private fun openAskScreen() {
         scope.launch {
+            // "Ask about this screen" moves the app the user is looking at into a NEW conversation.
+            // Doing that while another conversation is running/waiting is how 42c and 7f15 ended up
+            // fighting over 欢乐斗地主 (2026-12-15): 42c was still running when Ask made 7f15 and took
+            // the game. Do not move the app or create a competing session; bring the active one
+            // forward so the user can stop/answer it, then ask again.
+            AgentStatus.activeAskConflict(store.status.value)?.let { active ->
+                Toast.makeText(service, R.string.ball_arc_ask_busy, Toast.LENGTH_LONG).show()
+                launch(
+                    Intent(service, MainActivity::class.java).putExtra(MainActivity.EXTRA_SESSION, active),
+                    amStart(MAIN_ACTIVITY, MainActivity.EXTRA_SESSION to active),
+                )
+                return@launch
+            }
             val id = store.newSessionId()
             val result = runCatching { agentScreen.takeUserApp(id) }.getOrNull()
             when (result) {

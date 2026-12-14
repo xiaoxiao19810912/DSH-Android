@@ -13,4 +13,5 @@
     <string name="ball_arc_collapse">Collapse</string>
     <string name="ball_arc_hide_toast">Floating button hidden. Re-enable it in DSH settings.</string>
     <string name="ball_arc_ask_no_app">The current screen has no app that can move into a virtual screen (home or DSH itself); opened a new chat instead</string>
+    <string name="ball_arc_ask_busy">A conversation is running or waiting for you; stop or answer it before asking about this screen (the app was not moved)</string>
 </resources>
