@@ -47,6 +47,7 @@ import io.github.jackwener.dsh.core.capability.str
 import io.github.jackwener.dsh.core.model.Risk
 import io.github.jackwener.dsh.core.model.ToolGroup
 import io.github.jackwener.dsh.core.platform.DeviceShell
+import io.github.jackwener.dsh.core.screen.ScreenControl
 import io.github.jackwener.dsh.core.session.SessionStore
 import io.github.jackwener.dsh.core.session.TakeoverAnswer
 import io.github.jackwener.dsh.service.DshAccessibilityService
@@ -75,6 +76,7 @@ class ScreenTools @Inject constructor(
     private val ocr: ScreenOcr,
     private val knowledge: AppKnowledge,
     private val guard: ActionGuard,
+    private val screenControl: ScreenControl,
 ) : ToolSet {
     /** What the model has seen of one screen of one conversation. */
     private class View {
@@ -258,6 +260,7 @@ class ScreenTools @Inject constructor(
      */
     private suspend fun takeover(call: CallContext, t: ScreenTarget, toolName: String, reason: String, kind: String, why: String = "This step needs the user"): ToolResult {
         val sid = call.sessionId
+        screenControl.blocked(sid)?.let { return blockedResult(it) }
         if (call.unattended || sid.isEmpty()) return ToolResult.error("needs_user",
             "$why ($reason). Automations cannot hand steps to the user; stop and report this.")
         val answer = agent.holding(sid) {
@@ -357,6 +360,21 @@ class ScreenTools @Inject constructor(
             t.off?.let { return ToolResult.error("agent_display_off", it) }
             if (t.agent && risk != Risk.read && agent.userTookOver(call.sessionId)) return ToolResult.error("user_took_over",
                 "The user took the app over from the agent screen and is using it on their own screen. Do not operate it; wait for their message or ask them.")
+            if (risk == Risk.write) {
+                when (screenControl.beginWrite(call.sessionId)) {
+                    ScreenControl.Block.UserInControl -> return ToolResult.error("user_in_control",
+                        "The user is controlling the agent screen right now. This action was not run; wait until they finish and tap Continue.")
+                    ScreenControl.Block.ControlRequested -> return ToolResult.error("user_taking_control",
+                        "The user is taking control of the agent screen. This action was not run; wait for control to be released.")
+                    null -> {}
+                }
+                return try {
+                    val r = run(args, call, t)
+                    t.note?.let { r.prependText(it) } ?: r
+                } finally {
+                    screenControl.endWrite(call.sessionId)
+                }
+            }
             val r = run(args, call, t)
             return t.note?.let { r.prependText(it) } ?: r
         }
@@ -368,7 +386,9 @@ class ScreenTools @Inject constructor(
                 "agent screen, on the same page, instead of opening a new copy. Use it only when the user asks to continue with or work on " +
                 "the app they are using. If Android refuses the move, the app is opened fresh on the agent screen and the result says the page " +
                 "may not be preserved. When the task is done, ask the user whether to put it back; if they say yes, call present_to_user.", {}) {
-            override suspend fun invoke(args: JsonObject, call: CallContext): ToolResult = when (val r = agent.takeUserApp(call.sessionId)) {
+            override suspend fun invoke(args: JsonObject, call: CallContext): ToolResult {
+                screenControl.beginWrite(call.sessionId)?.let { return blockedResult(it) }
+                return try { when (val r = agent.takeUserApp(call.sessionId)) {
                 is AgentScreen.TakeUserAppResult.Moved -> ToolResult.text(
                     "Took over ${agent.label(r.task.packageName)} (${r.task.packageName}) from the user's screen, on the page they had open. " +
                         "When done, ask the user whether to put it back on their screen; if yes, call present_to_user."
@@ -379,18 +399,22 @@ class ScreenTools @Inject constructor(
                         "if yes, call present_to_user."
                 )
                 is AgentScreen.TakeUserAppResult.Failed -> ToolResult.error(r.code, r.message)
+                } } finally { screenControl.endWrite(call.sessionId) }
             }
         },
         object : Tool("present_to_user", ToolGroup.Screen, Risk.write, true,
             "Move the app currently on this conversation's agent screen back to the user's own screen, in front, keeping the same task and " +
                 "page (do not reopen it). Use it when the user wants the app back or after they agree to take it. " +
                 "Further screen actions on it then need app_launch or take_user_app again.", {}) {
-            override suspend fun invoke(args: JsonObject, call: CallContext): ToolResult = when (val r = agent.presentToUser(call.sessionId)) {
+            override suspend fun invoke(args: JsonObject, call: CallContext): ToolResult {
+                screenControl.beginWrite(call.sessionId)?.let { return blockedResult(it) }
+                return try { when (val r = agent.presentToUser(call.sessionId)) {
                 is AgentScreen.PresentResult.Moved -> ToolResult.text(
                     "${agent.label(r.task.packageName)} (${r.task.packageName}) is now in front on the user's screen. " +
                         "Further screen actions need app_launch or take_user_app again."
                 )
                 is AgentScreen.PresentResult.Failed -> ToolResult.error(r.code, r.message)
+                } } finally { screenControl.endWrite(call.sessionId) }
             }
         },
         object : ScreenTool("screen_read", Risk.read, true,
@@ -658,10 +682,20 @@ class ScreenTools @Inject constructor(
                 string("kind", "Kind of step", required = true, enum = KINDS.split(", "))
                 screen()
             }, timeoutMs = ToolDescriptor.UNLOCK_TIMEOUT_MS) {
-            override suspend fun invoke(args: JsonObject, call: CallContext): ToolResult =
-                takeover(call, agent.target(call.sessionId, args.str("screen")), name, args.reqStr("reason"), args.str("kind") ?: "other")
+            override suspend fun invoke(args: JsonObject, call: CallContext): ToolResult {
+                screenControl.blocked(call.sessionId)?.let { return blockedResult(it) }
+                return takeover(call, agent.target(call.sessionId, args.str("screen")), name, args.reqStr("reason"), args.str("kind") ?: "other")
+            }
         },
     )
+
+    /** Map a user-control refusal to the model-facing error shared by every affected tool. */
+    private fun blockedResult(block: ScreenControl.Block): ToolResult = when (block) {
+        ScreenControl.Block.UserInControl -> ToolResult.error("user_in_control",
+            "The user is controlling the agent screen right now. This action was not run; wait until they finish and tap Continue.")
+        ScreenControl.Block.ControlRequested -> ToolResult.error("user_taking_control",
+            "The user is taking control of the agent screen. This action was not run; wait for control to be released.")
+    }
 
     private fun JsonObject.only(vararg keys: String) = JsonObject(filter { it.key in keys })
 

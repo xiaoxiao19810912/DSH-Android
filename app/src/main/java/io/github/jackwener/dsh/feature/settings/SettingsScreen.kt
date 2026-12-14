@@ -218,14 +218,14 @@ private fun GeneralSection(vm: SettingsViewModel, onAddProvider: (String) -> Uni
     val s by vm.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val tick = resumeTick()
-    val canOverlay = remember(tick) { Settings.canDrawOverlays(context) }
+    val canA11y = remember(tick) { PermissionCatalog.a11yEnabled(context) }
     val isAssistant = remember(tick) { vm.isDefaultAssistant() }
-    // The floating ball needs "display over other apps" first; it is only switched on once granted.
+    // The floating ball is hosted by the accessibility service; switch it on once that is enabled.
     var wantBall by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(canOverlay) { if (wantBall && canOverlay) { wantBall = false; vm.setBall(true) } }
-    val openOverlay = {
+    LaunchedEffect(canA11y) { if (wantBall && canA11y) { wantBall = false; vm.setBall(true) } }
+    val openA11y = {
         wantBall = true
-        runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))) }
+        runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
             .onFailure { runCatching { context.startActivity(PermissionCatalog.appDetails(context)) } }
         Unit
     }
@@ -257,11 +257,11 @@ private fun GeneralSection(vm: SettingsViewModel, onAddProvider: (String) -> Uni
     }
     SettingsGroupTitle(stringResource(R.string.set_entry_points))
     SettingsCard {
-        val ballBlocked = (s.floatingBall || wantBall) && !canOverlay
-        SettingsRow(stringResource(R.string.floating_ball), stringResource(if (ballBlocked) R.string.overlay_needed else R.string.floating_ball_desc), divider = false,
-            onClick = if (ballBlocked) openOverlay else null,
-            trailing = { DSwitch(s.floatingBall && canOverlay, { on -> if (on && !canOverlay) openOverlay() else { wantBall = false; vm.setBall(on) } }) })
-        if (s.floatingBall && canOverlay) SettingsRow(stringResource(R.string.ball_status_setting), stringResource(R.string.ball_status_setting_desc),
+        val ballBlocked = (s.floatingBall || wantBall) && !canA11y
+        SettingsRow(stringResource(R.string.floating_ball), stringResource(if (ballBlocked) R.string.ball_needs_accessibility else R.string.floating_ball_desc), divider = false,
+            onClick = if (ballBlocked) openA11y else null,
+            trailing = { DSwitch(s.floatingBall && canA11y, { on -> if (on && !canA11y) openA11y() else { wantBall = false; vm.setBall(on) } }) })
+        if (s.floatingBall && canA11y) SettingsRow(stringResource(R.string.ball_status_setting), stringResource(R.string.ball_status_setting_desc),
             trailing = { DSwitch(s.ballStatus, { vm.setBallStatus(it) }) })
         SettingsRow(stringResource(R.string.default_assistant), stringResource(R.string.default_assistant_desc), onClick = { vm.openAssistantSettings(context) },
             trailing = {

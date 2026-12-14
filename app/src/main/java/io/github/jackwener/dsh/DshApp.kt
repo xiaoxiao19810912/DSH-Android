@@ -3,12 +3,10 @@ package io.github.jackwener.dsh
 import android.app.Application
 import dagger.hilt.android.HiltAndroidApp
 import io.github.jackwener.dsh.core.capability.AgentScreen
-import io.github.jackwener.dsh.core.data.SettingsRepository
 import io.github.jackwener.dsh.core.platform.AppLanguage
 import io.github.jackwener.dsh.core.platform.Notifications
 import io.github.jackwener.dsh.core.trigger.TriggerEvents
 import io.github.jackwener.dsh.core.trigger.TriggerHub
-import io.github.jackwener.dsh.service.FloatingBallService
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,7 +17,6 @@ import javax.inject.Inject
 @HiltAndroidApp
 class DshApp : Application(), coil3.SingletonImageLoader.Factory {
     @Inject lateinit var triggers: dagger.Lazy<TriggerHub>
-    @Inject lateinit var settings: dagger.Lazy<SettingsRepository>
     @Inject lateinit var secrets: dagger.Lazy<io.github.jackwener.dsh.core.data.SecretStore>
     @Inject lateinit var agentScreen: dagger.Lazy<AgentScreen>
     @Inject lateinit var updater: dagger.Lazy<io.github.jackwener.dsh.core.update.AppUpdater>
@@ -41,7 +38,6 @@ class DshApp : Application(), coil3.SingletonImageLoader.Factory {
             // Import :engine crash records (ApplicationExitInfo / tombstones) from earlier runs.
             runCatching { engine.get().collectExits() }
             runCatching { triggers.get().sync() }.onFailure { android.util.Log.e("DshApp", "automation sync failed", it) }
-            if (settings.get().current().floatingBall) runCatching { FloatingBallService.setEnabled(this@DshApp, true) }
             runCatching { agentScreen.get().restoreLeftoverMutes() }
             // 引擎常驻 (#52): every start of :main, including the one boot / an app update / a re-created engine service causes.
             runCatching { engine.get().keepAlive() }

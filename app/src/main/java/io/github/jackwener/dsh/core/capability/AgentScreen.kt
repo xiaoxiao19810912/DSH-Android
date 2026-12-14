@@ -13,6 +13,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.jackwener.dsh.core.data.SettingsRepository
 import io.github.jackwener.dsh.core.platform.DisplayTiers
 import io.github.jackwener.dsh.core.platform.ShizukuShell
+import io.github.jackwener.dsh.core.screen.StatusBarWindow
+import io.github.jackwener.dsh.core.screen.StatusBarWindows
 import io.github.jackwener.dsh.service.DshAccessibilityService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -91,6 +93,7 @@ class AgentScreen @Inject constructor(
     @ApplicationContext private val context: Context,
     private val shizuku: ShizukuShell,
     private val settings: SettingsRepository,
+    private val textInput: TextInput,
 ) {
     private class Slot(@Volatile var displayId: Int, @Volatile var flags: Int?) {
         /** In its own display (power) group (Android 13+ trusted display); null when the service did not say. */
@@ -109,6 +112,8 @@ class AgentScreen @Inject constructor(
         val fromUser: MutableSet<Int> = ConcurrentHashMap.newKeySet()
         /** The user took the app over from the preview; agent-screen actions stop until they speak. */
         @Volatile var userTookOver = false
+        /** The real status-bar window owned by this display (Mika-dev); removed before the display. */
+        @Volatile var statusBar: StatusBarWindow? = null
     }
 
     private val slots = ConcurrentHashMap<String, Slot>()
@@ -183,7 +188,9 @@ class AgentScreen @Inject constructor(
     private suspend fun ensure(sessionId: String): Int? = mutex.withLock {
         current(sessionId)?.let { return it }
         val id = create() ?: return null
-        slots[key(sessionId)] = Slot(id, flagsOf(id))
+        val s = Slot(id, flagsOf(id))
+        slots[key(sessionId)] = s
+        s.statusBar = attachStatusBar(id)
         publish()
         id
     }
@@ -253,6 +260,8 @@ class AgentScreen @Inject constructor(
         val id = create() ?: return ScreenTarget(old, true, off = offMessage(lastCreateError))
         s.displayId = id
         s.flags = flagsOf(id)
+        s.statusBar?.remove()
+        s.statusBar = attachStatusBar(id)
         publish()
         val stuck = carried.filterNot { move(it.taskId, id) }
         // Content left on the old display goes with it (DESTROY_CONTENT_ON_REMOVAL); relaunched below.
@@ -279,6 +288,21 @@ class AgentScreen @Inject constructor(
         }
     }
 
+    /** Keep the session's agent screen alive while the user controls it; false when there is no screen. */
+    fun retain(sessionId: String): Boolean {
+        val s = slots[key(sessionId)] ?: return false
+        s.holds.incrementAndGet()
+        s.lastUsed = SystemClock.elapsedRealtime()
+        return true
+    }
+
+    /** Release a hold taken by [retain] (never goes below zero). */
+    fun releaseHold(sessionId: String) {
+        val s = slots[key(sessionId)] ?: return
+        s.holds.updateAndGet { (it - 1).coerceAtLeast(0) }
+        s.lastUsed = SystemClock.elapsedRealtime()
+    }
+
     suspend fun release(sessionId: String) {
         val s = slots[key(sessionId)] ?: return
         // Handing the user's own tasks back is part of releasing their screen. If Android
@@ -295,6 +319,8 @@ class AgentScreen @Inject constructor(
                 unmute(s, t.packageName)
             }
         }
+        s.statusBar?.remove()
+        s.statusBar = null
         if (!slots.remove(key(sessionId), s)) return
         publish()
         s.muted.toList().forEach { unmute(s, it) }
@@ -524,6 +550,73 @@ class AgentScreen @Inject constructor(
         if (!blank()) return false
         delay(300)
         return blank()
+    }
+
+    // ---- manual user input (the apply-control PiP) ----------------------------------------------
+
+    /**
+     * What happened when the user tried to type into the agent screen. The UI turns NoFocus and
+     * Failed into actionable hints; the model never calls this path.
+     */
+    enum class InputOutcome { Ok, NotInControl, NoAccessibility, NoFocus, Failed }
+
+    /**
+     * Touch at normalised coordinates (0..1) from the PiP. Uses the accessibility gesture first
+     * (works on the virtual display on current Android versions), then the shell's `input` (which
+     * targets the display explicitly) as a fallback. Only called while the user holds control.
+     */
+    suspend fun userTap(displayId: Int, nx: Float, ny: Float): Boolean {
+        val m = displayMetrics(displayId) ?: return false
+        val x = (nx.coerceIn(0f, 1f) * m.widthPixels).toInt()
+        val y = (ny.coerceIn(0f, 1f) * m.heightPixels).toInt()
+        val svc = DshAccessibilityService.instance
+        if (svc != null && runCatching { svc.tap(x.toFloat(), y.toFloat(), 60, displayId) }.getOrDefault(false)) return true
+        return runCatching { withContext(Dispatchers.IO) { shizuku.exec("input -d $displayId tap $x $y", 10_000).code == 0 } }.getOrDefault(false)
+    }
+
+    /** Drag at normalised coordinates from the PiP (same transport rules as [userTap]). */
+    suspend fun userSwipe(displayId: Int, nx1: Float, ny1: Float, nx2: Float, ny2: Float, durationMs: Long = 300): Boolean {
+        val m = displayMetrics(displayId) ?: return false
+        val x1 = (nx1.coerceIn(0f, 1f) * m.widthPixels).toInt()
+        val y1 = (ny1.coerceIn(0f, 1f) * m.heightPixels).toInt()
+        val x2 = (nx2.coerceIn(0f, 1f) * m.widthPixels).toInt()
+        val y2 = (ny2.coerceIn(0f, 1f) * m.heightPixels).toInt()
+        val svc = DshAccessibilityService.instance
+        if (svc != null && runCatching { svc.swipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), durationMs, displayId) }.getOrDefault(false)) return true
+        return runCatching {
+            withContext(Dispatchers.IO) { shizuku.exec("input -d $displayId swipe $x1 $y1 $x2 $y2 ${durationMs.toInt()}", 10_000).code == 0 }
+        }.getOrDefault(false)
+    }
+
+    /** Back on the agent screen (the PiP's back control). Only the virtual display receives it. */
+    suspend fun userBack(displayId: Int): Boolean = runCatching {
+        withContext(Dispatchers.IO) { shizuku.exec("input -d $displayId keyevent 4", 10_000).code == 0 }
+    }.getOrDefault(false)
+
+    /**
+     * Type into the focused editable field of the agent screen. [append] is false for the PiP's
+     * explicit "type" action so the submitted text matches exactly what the user entered.
+     */
+    suspend fun userType(displayId: Int, text: String): InputOutcome {
+        if (text.isEmpty()) return InputOutcome.Failed
+        val svc = DshAccessibilityService.instance ?: return InputOutcome.NoAccessibility
+        val target = runCatching {
+            svc.snapshot(displayId).nodes.firstOrNull { it.isEditable && it.isFocused }
+        }.getOrNull() ?: return InputOutcome.NoFocus
+        return if (textInput.type(svc, target, text, append = false, displayId = displayId) != null) InputOutcome.Ok else InputOutcome.Failed
+    }
+
+    @Suppress("DEPRECATION")
+    private fun displayMetrics(displayId: Int): DisplayMetrics? {
+        val dm = context.getSystemService(DisplayManager::class.java) ?: return null
+        val d = dm.getDisplay(displayId) ?: return null
+        return DisplayMetrics().also { d.getRealMetrics(it) }
+    }
+
+    /** A real window on the agent display so screenshots include the time/battery bar. */
+    private fun attachStatusBar(displayId: Int): StatusBarWindow? {
+        val m = displayMetrics(displayId) ?: return null
+        return StatusBarWindows.attach(context, displayId, m.widthPixels, m.heightPixels)
     }
 
     internal companion object {

@@ -46,6 +46,7 @@ import io.github.jackwener.dsh.core.remote.RemoteEngines
 import io.github.jackwener.dsh.core.remote.RemoteHost
 import io.github.jackwener.dsh.core.remote.RemoteHostStore
 import io.github.jackwener.dsh.core.remote.RemoteState
+import io.github.jackwener.dsh.core.screen.ScreenControl
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -244,6 +245,7 @@ class HomeViewModel @Inject constructor(
     engine: EngineManager,
     settings: SettingsRepository,
     private val agentScreen: AgentScreen,
+    private val screenControl: ScreenControl,
     remoteHosts: RemoteHostStore,
     remotes: RemoteEngines,
 ) : ConversationController(store, engine, settings, remoteHosts, remotes) {
@@ -257,6 +259,17 @@ class HomeViewModel @Inject constructor(
             remoteHosts.workspace.collect { ws ->
                 val cur = live.value
                 if (!cur.exists && !cur.running && cur.events.isEmpty() && cur.hostId != ws) store.setHost(cur.sessionId, ws)
+            }
+        }
+        // Control belongs to the conversation the user is looking at. Leaving it must not keep
+        // the old agent screen locked against the model.
+        viewModelScope.launch {
+            var last = currentId.value
+            currentId.collect { cur ->
+                if (cur != last) {
+                    screenControl.finish(last)
+                    last = cur
+                }
             }
         }
     }
@@ -278,13 +291,40 @@ class HomeViewModel @Inject constructor(
     val agentDisplay: StateFlow<Int?> = combine(currentId, agentScreen.displays) { id, m -> m[id] }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    /** Mika's apply-control state for the open conversation's virtual screen. */
+    val screenControlState: StateFlow<ScreenControl.State> = combine(currentId, screenControl.states) { id, m ->
+        m[id] ?: ScreenControl.State()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ScreenControl.State())
+
+    /** Ask for control of the virtual screen; the model's in-flight screen write finishes first. */
+    fun requestScreenControl() = viewModelScope.launch { screenControl.request(id) }
+
+    /** Return control to the model. */
+    fun continueScreenControl() = screenControl.finish(id)
+
+    /** The PiP's touch controls; normalised coordinates map onto the virtual display. */
+    fun screenTap(displayId: Int, nx: Float, ny: Float) {
+        viewModelScope.launch { agentScreen.userTap(displayId, nx, ny) }
+    }
+
+    fun screenSwipe(displayId: Int, nx1: Float, ny1: Float, nx2: Float, ny2: Float) {
+        viewModelScope.launch { agentScreen.userSwipe(displayId, nx1, ny1, nx2, ny2) }
+    }
+
+    fun screenBack(displayId: Int) {
+        viewModelScope.launch { agentScreen.userBack(displayId) }
+    }
+
+    /** Text from the PiP goes to the focused field of the virtual screen, never to the chat composer. */
+    suspend fun typeOnScreen(displayId: Int, text: String): AgentScreen.InputOutcome {
+        if (screenControl.mode(id) != ScreenControl.Mode.Manual) return AgentScreen.InputOutcome.NotInControl
+        return agentScreen.userType(displayId, text)
+    }
+
     /** One preview frame of the agent screen, [maxWidth] px wide; null when there is none. */
     suspend fun agentFrame(displayId: Int, maxWidth: Int): ImageBitmap? = agentScreen.frame(displayId, maxWidth)?.let { jpeg ->
         withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.asImageBitmap() }
     }
-
-    /** 我来接管: the agent screen's app moves to the user's screen; the agent stops acting there until the user writes. */
-    fun takeOverAgentScreen(onDone: (Boolean) -> Unit) = viewModelScope.launch { onDone(agentScreen.handToUser(id, byUser = true) != null) }
 
     /** The workspace's conversations (#51): this phone's, or one computer's. */
     val sessions: StateFlow<List<SessionEntity>> = combine(store.conversations, remoteHosts.workspace) { rows, ws -> rows.filter { it.hostId == ws } }
@@ -306,6 +346,11 @@ class HomeViewModel @Inject constructor(
     fun delete(id: String) = viewModelScope.launch {
         store.delete(id)
         if (id == this@HomeViewModel.id) newSession()
+    }
+
+    override fun onCleared() {
+        screenControl.finish(id)
+        super.onCleared()
     }
 }
 

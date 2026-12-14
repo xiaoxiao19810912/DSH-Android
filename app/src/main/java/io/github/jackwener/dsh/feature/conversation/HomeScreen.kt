@@ -162,7 +162,7 @@ private fun ConversationPane(vm: HomeViewModel, onMenu: () -> Unit, onSettings: 
             if (!empty) IconBtn(R.drawable.dsw_new_chat_outline, { vm.newSession(null) }, size = 40.dp, iconSize = 18.dp, tint = c.labelPrimary, contentDescription = stringResource(R.string.new_session))
         }
         val agentDisplay by vm.agentDisplay.collectAsStateWithLifecycle()
-        agentDisplay?.takeIf { live.running }?.let { AgentPreview(vm, it) }
+        val screenControl by vm.screenControlState.collectAsStateWithLifecycle()
         // Each conversation's list position and tail-following outlive 轨迹 and switching away (#76).
         val streams = rememberSaveableStateHolder()
         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -182,6 +182,7 @@ private fun ConversationPane(vm: HomeViewModel, onMenu: () -> Unit, onSettings: 
                     }
                 }
             }
+            if (view == SessionView.Chat) agentDisplay?.let { AgentPip(vm, it, screenControl, Modifier.fillMaxSize()) }
         }
         if (!empty && view == SessionView.Chat) BottomDock(vm, composer, settings, live, conv, onAutomation, onSettings)
         else if (view == SessionView.Trajectory) {

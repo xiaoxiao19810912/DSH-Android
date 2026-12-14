@@ -240,14 +240,6 @@
         </service>
 
         <service
-            android:name=".service.FloatingBallService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Shows the user-enabled floating button that opens the assistant." />
-        </service>
-
-        <service
             android:name=".service.DshAccessibilityService"
             android:exported="true"
             android:label="@string/app_name"

@@ -3,10 +3,9 @@ package io.github.jackwener.dsh.service
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
-import android.app.Service
+import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -14,9 +13,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.hardware.input.InputManager
 import android.os.Build
-import android.os.IBinder
 import android.os.SystemClock
-import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -28,11 +25,12 @@ import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.core.app.NotificationCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
-import dagger.hilt.android.AndroidEntryPoint
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.components.SingletonComponent
 import io.github.jackwener.dsh.MainActivity
 import io.github.jackwener.dsh.R
 import io.github.jackwener.dsh.core.capability.AgentScreen
@@ -40,7 +38,6 @@ import io.github.jackwener.dsh.core.capability.CapabilityHub
 import io.github.jackwener.dsh.core.capability.LiveCall
 import io.github.jackwener.dsh.core.data.SettingsRepository
 import io.github.jackwener.dsh.core.platform.ActivityStarts
-import io.github.jackwener.dsh.core.platform.Notifications
 import io.github.jackwener.dsh.core.session.Block
 import io.github.jackwener.dsh.core.session.RowStatus
 import io.github.jackwener.dsh.core.session.SessionStore
@@ -60,7 +57,6 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import javax.inject.Inject
 import kotlin.math.abs
 
 /**
@@ -69,16 +65,21 @@ import kotlin.math.abs
  * conversation (TapTargets), otherwise the quick panel;
  * a double tap sends the current screen to the quick panel.
  *
- * With 操作时显示状态 on, a one-line capsule beside it says what the running turn does (or that it
- * needs the user, or how it ended), and a glowing border frames the screen while the agent
- * operates the user's own screen. None of them shows in DSH's own screenshots ([withoutOverlays]).
+ * This is the Mika-style accessibility host: it lives inside [DshAccessibilityService] and adds
+ * every window with TYPE_ACCESSIBILITY_OVERLAY, so no foreground service and no "display over
+ * other apps" permission are needed. It is visible only while the user's floatingBall setting is on.
+ * None of the windows shows in DSH's own screenshots ([withoutOverlays]).
  */
-@AndroidEntryPoint
-class FloatingBallService : Service() {
-    @Inject lateinit var store: SessionStore
-    @Inject lateinit var settings: SettingsRepository
-    @Inject lateinit var hub: CapabilityHub
-    @Inject lateinit var agentScreen: AgentScreen
+class FloatingBallController(
+    private val service: AccessibilityService,
+    private val store: SessionStore,
+    private val settings: SettingsRepository,
+    private val hub: CapabilityHub,
+    private val agentScreen: AgentScreen,
+) {
+    private var started = false
+    /** The user's floatingBall setting; the accessibility service exists even while the ball is off. */
+    private var enabled = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var wm: WindowManager
     private var view: ImageView? = null
@@ -104,28 +105,22 @@ class FloatingBallService : Service() {
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    override fun onCreate() {
-        super.onCreate()
-        val fgsOk = runCatching {
-            startForeground(Notifications.ID_BALL, NotificationCompat.Builder(this, Notifications.CHANNEL_MONITOR)
-                .setSmallIcon(R.drawable.ic_stat_dsh).setContentTitle(getString(R.string.ball_running)).setOngoing(true).setSilent(true)
-                .setContentIntent(Notifications.openRunning(this)).build(),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        }.isSuccess
-        if (!fgsOk || !Settings.canDrawOverlays(this)) { stopSelf(); return }
-        wm = getSystemService(WindowManager::class.java)
-        val size = (48 * resources.displayMetrics.density).toInt()
-        val margin = (8 * resources.displayMetrics.density).toInt()
+    fun start() {
+        if (started || destroyed) return
+        wm = service.getSystemService(WindowManager::class.java)
+        val size = (48 * service.resources.displayMetrics.density).toInt()
+        val margin = (8 * service.resources.displayMetrics.density).toInt()
         val screenH = screenSize(wm).second
-        val lp = WindowManager.LayoutParams(size, size, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        val lp = WindowManager.LayoutParams(size, size, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply {
             gravity = Gravity.TOP or Gravity.START
             x = screenSize(wm).first - size - margin; y = screenH / 3
         }
-        val v = ImageView(this).apply {
+        val v = ImageView(service).apply {
             setImageResource(R.drawable.ic_ball)
             alpha = 0.85f
-            contentDescription = getString(R.string.app_name)
+            contentDescription = service.getString(R.string.app_name)
+            visibility = View.GONE
         }
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0
         var lastTap = 0L
@@ -173,16 +168,18 @@ class FloatingBallService : Service() {
                 else -> false
             }
         }
-        if (runCatching { wm.addView(v, lp) }.isFailure) { stopSelf(); return }
+        if (runCatching { wm.addView(v, lp) }.isFailure) return
         view = v
         addCapsule()
         active = this
+        started = true
         ProcessLifecycleOwner.get().lifecycle.addObserver(appInFront)
         scope.launch {
             store.status.map { st -> st.entries.firstOrNull { it.value == RowStatus.Approval || it.value == RowStatus.Question }?.key to st.values.any { it == RowStatus.Running } }
                 .distinctUntilChanged().collect { (waiting, running) -> show(waiting, running) }
         }
         scope.launch { settings.settings.map { it.ballStatus }.distinctUntilChanged().collect { statusOn = it; render() } }
+        scope.launch { settings.settings.map { it.floatingBall }.distinctUntilChanged().collect { enabled = it; render() } }
         scope.launch { followStatus() }
         scope.launch { followControl() }
     }
@@ -191,19 +188,19 @@ class FloatingBallService : Service() {
     private fun render() {
         if (destroyed) return
         val shooting = shotHides > 0
-        view?.visibility = when { inFront -> View.GONE; shooting -> View.INVISIBLE; else -> View.VISIBLE }
-        capsule?.visibility = if (statusOn && !inFront && !shooting && !dragging && capsuleSession != null) View.VISIBLE else View.GONE
-        val showBorder = statusOn && controlling && !shooting && (border != null || addBorder())
+        view?.visibility = when { !enabled -> View.GONE; inFront -> View.GONE; shooting -> View.INVISIBLE; else -> View.VISIBLE }
+        capsule?.visibility = if (enabled && statusOn && !inFront && !shooting && !dragging && capsuleSession != null) View.VISIBLE else View.GONE
+        val showBorder = enabled && statusOn && controlling && !shooting && (border != null || addBorder())
         border?.visibility = if (showBorder) View.VISIBLE else View.GONE
         if (showBorder && borderPulse == null) borderPulse = ObjectAnimator.ofFloat(border, View.ALPHA, 1f, 0.45f).apply {
             duration = 1200; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; start()
         } else if (!showBorder) { borderPulse?.cancel(); borderPulse = null }
     }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun dp(v: Int) = (v * service.resources.displayMetrics.density).toInt()
 
     private fun addCapsule() {
-        val c = TextView(this).apply {
+        val c = TextView(service).apply {
             setTextColor(0xFFFFFFFF.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setSingleLine(); ellipsize = TextUtils.TruncateAt.END
@@ -211,9 +208,9 @@ class FloatingBallService : Service() {
             setPadding(dp(12), 0, dp(12), 0)
             background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(CAPSULE_FILL) }
             visibility = View.GONE
-            setOnClickListener { capsuleSession?.let { id -> go(TapTargets.capsule(id, QuickActivity.panelSession(this@FloatingBallService))) } }
+            setOnClickListener { capsuleSession?.let { id -> go(TapTargets.capsule(id, QuickActivity.panelSession(service))) } }
         }
-        val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, dp(32), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, dp(32), WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START }
         if (runCatching { wm.addView(c, lp) }.isFailure) return
         capsule = c
@@ -235,11 +232,10 @@ class FloatingBallService : Service() {
         runCatching { wm.updateViewLayout(c, lp) }
     }
 
-    /** False when the overlay permission is gone: the service stops (the ball cannot be shown either). */
+    /** Create the screen-edge frame on first use; false when the system refuses the overlay. */
     private fun addBorder(): Boolean {
-        if (!Settings.canDrawOverlays(this)) { stopSelf(); return false }
         val (w, h) = screenSize(wm)
-        val lp = WindowManager.LayoutParams(w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        val lp = WindowManager.LayoutParams(w, h, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT).apply {
@@ -247,10 +243,10 @@ class FloatingBallService : Service() {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             if (Build.VERSION.SDK_INT >= 30) fitInsetsTypes = 0
             // Android 12+ passes touches through another app's overlay only when it is at most this opaque.
-            if (Build.VERSION.SDK_INT >= 31) alpha = getSystemService(InputManager::class.java).maximumObscuringOpacityForTouch
+            if (Build.VERSION.SDK_INT >= 31) alpha = service.getSystemService(InputManager::class.java).maximumObscuringOpacityForTouch
         }
-        val b = ControlBorder(this).apply { visibility = View.GONE }
-        if (runCatching { wm.addView(b, lp) }.isFailure) { stopSelf(); return false }
+        val b = ControlBorder(service).apply { visibility = View.GONE }
+        if (runCatching { wm.addView(b, lp) }.isFailure) return false
         border = b
         return true
     }
@@ -298,26 +294,26 @@ class FloatingBallService : Service() {
 
     private fun capsuleText(s: CapsuleStatus, app: String?): String = when (s) {
         is CapsuleStatus.NeedsYou -> when (s.need) {
-            CapsuleStatus.Need.Permission -> getString(R.string.status_needs_you, getString(R.string.status_permission))
-            CapsuleStatus.Need.Approval -> s.detail?.let { getString(R.string.status_needs_you, getString(R.string.status_approve, getString(ToolPresentation.info(it).title))) }
-            else -> s.detail?.takeIf { it.isNotBlank() }?.let { getString(R.string.status_needs_you, it.lineSequence().first()) }
-        } ?: getString(R.string.ball_needs_you)
+            CapsuleStatus.Need.Permission -> service.getString(R.string.status_needs_you, service.getString(R.string.status_permission))
+            CapsuleStatus.Need.Approval -> s.detail?.let { service.getString(R.string.status_needs_you, service.getString(R.string.status_approve, service.getString(ToolPresentation.info(it).title))) }
+            else -> s.detail?.takeIf { it.isNotBlank() }?.let { service.getString(R.string.status_needs_you, it.lineSequence().first()) }
+        } ?: service.getString(R.string.ball_needs_you)
         is CapsuleStatus.Working -> {
             val step = s.step?.let(::stepText)
             when {
-                s.background && app != null -> if (step != null) getString(R.string.status_background_step, app, step) else getString(R.string.status_background, app)
-                else -> step ?: getString(R.string.status_thinking)
+                s.background && app != null -> if (step != null) service.getString(R.string.status_background_step, app, step) else service.getString(R.string.status_background, app)
+                else -> step ?: service.getString(R.string.status_thinking)
             }
         }
-        is CapsuleStatus.Ended -> getString(when (s.end) {
+        is CapsuleStatus.Ended -> service.getString(when (s.end) {
             CapsuleStatus.End.Done -> R.string.turn_done; CapsuleStatus.End.Stopped -> R.string.turn_stopped; CapsuleStatus.End.Failed -> R.string.status_failed
         })
     }
 
     /** The conversation row's wording: tool title plus its one-line summary (点击 “提交订单”). */
     private fun stepText(t: Block.Tool): String {
-        val title = getString(ToolPresentation.info(t.name).title)
-        return ToolPresentation.summary(this, t)?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { "$title $it" } ?: title
+        val title = service.getString(ToolPresentation.info(t.name).title)
+        return ToolPresentation.summary(service, t)?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { "$title $it" } ?: title
     }
 
     /** The border shows while a turn operates the user's own screen ([AgentStatus.borderUntil]). */
@@ -364,7 +360,7 @@ class FloatingBallService : Service() {
     private fun show(waiting: String?, running: Boolean) {
         val v = view ?: return
         v.setImageResource(when { waiting != null -> R.drawable.ic_ball_attention; running -> R.drawable.ic_ball_working; else -> R.drawable.ic_ball })
-        v.contentDescription = getString(when { waiting != null -> R.string.ball_needs_you; running -> R.string.ball_working; else -> R.string.app_name })
+        v.contentDescription = service.getString(when { waiting != null -> R.string.ball_needs_you; running -> R.string.ball_working; else -> R.string.app_name })
         if (running && waiting == null) {
             if (pulse == null) pulse = ObjectAnimator.ofFloat(v, View.ALPHA, 0.85f, 0.45f).apply {
                 duration = 900; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; start()
@@ -380,10 +376,10 @@ class FloatingBallService : Service() {
         if (view == null) return
         scope.launch {
             if (!ScreenContext.captureScreen()) {
-                Toast.makeText(this@FloatingBallService, R.string.ball_screen_needs_a11y, Toast.LENGTH_SHORT).show()
+                Toast.makeText(service, R.string.ball_screen_needs_a11y, Toast.LENGTH_SHORT).show()
                 return@launch open()
             }
-            ActivityStarts.start(this@FloatingBallService, Intent(this@FloatingBallService, QuickActivity::class.java).putExtra(QuickActivity.EXTRA_SCREEN, true))
+            ActivityStarts.start(service, Intent(service, QuickActivity::class.java).putExtra(QuickActivity.EXTRA_SCREEN, true))
         }
     }
 
@@ -392,13 +388,12 @@ class FloatingBallService : Service() {
         if (android.os.Build.VERSION.SDK_INT >= 30) wm.currentWindowMetrics.bounds.let { it.width() to it.height() }
         else android.util.DisplayMetrics().also { @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(it) }.let { it.widthPixels to it.heightPixels }
 
-    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
-        super.onConfigurationChanged(newConfig)
+    fun onConfigurationChanged() {
         val v = view ?: return
         val lp = v.layoutParams as? WindowManager.LayoutParams ?: return
-        val wm = getSystemService(WindowManager::class.java)
+        val wm = service.getSystemService(WindowManager::class.java)
         val (w, h) = screenSize(wm)
-        val margin = (8 * resources.displayMetrics.density).toInt()
+        val margin = (8 * service.resources.displayMetrics.density).toInt()
         lp.x = if (lp.x + lp.width / 2 < w / 2) margin else w - lp.width - margin
         lp.y = lp.y.coerceIn(0, (h - lp.height).coerceAtLeast(0))
         runCatching { wm.updateViewLayout(v, lp) }
@@ -407,16 +402,16 @@ class FloatingBallService : Service() {
     }
 
     /** A tap: the conversation waiting for the user or running (never a new one while a task runs, #39), else the quick panel. */
-    private fun open() = go(TapTargets.ball(store.status.value, capsuleSession, QuickActivity.panelSession(this)))
+    private fun open() = go(TapTargets.ball(store.status.value, capsuleSession, QuickActivity.panelSession(service)))
 
-    private fun go(target: TapTarget) = ActivityStarts.start(this, when (target) {
-        is TapTarget.Conversation -> Intent(this, MainActivity::class.java).putExtra(MainActivity.EXTRA_SESSION, target.sessionId)
-        is TapTarget.Panel -> Intent(this, QuickActivity::class.java).apply { target.sessionId?.let { putExtra(QuickActivity.EXTRA_SESSION, it) } }
+    private fun go(target: TapTarget) = ActivityStarts.start(service, when (target) {
+        is TapTarget.Conversation -> Intent(service, MainActivity::class.java).putExtra(MainActivity.EXTRA_SESSION, target.sessionId)
+        is TapTarget.Panel -> Intent(service, QuickActivity::class.java).apply { target.sessionId?.let { putExtra(QuickActivity.EXTRA_SESSION, it) } }
     })
 
-    private fun openVoice() = ActivityStarts.start(this, Intent(this, QuickActivity::class.java).putExtra(QuickActivity.EXTRA_VOICE, true))
+    private fun openVoice() = ActivityStarts.start(service, Intent(service, QuickActivity::class.java).putExtra(QuickActivity.EXTRA_VOICE, true))
 
-    override fun onDestroy() {
+    fun stop() {
         destroyed = true
         if (active === this) active = null
         singleTapCb?.let { view?.removeCallbacks(it) }; singleTapCb = null
@@ -425,13 +420,11 @@ class FloatingBallService : Service() {
         pulse?.cancel(); pulse = null
         borderPulse?.cancel(); borderPulse = null
         ProcessLifecycleOwner.get().lifecycle.removeObserver(appInFront)
-        val wm = getSystemService(WindowManager::class.java)
+        val wm = service.getSystemService(WindowManager::class.java)
         listOfNotNull(view, capsule, border).forEach { runCatching { wm.removeView(it) } }
         view = null; capsule = null; border = null
-        super.onDestroy()
+        started = false
     }
-
-    override fun onBind(intent: Intent?): IBinder? = null
 
     /** Thin glowing frame along the screen edges; draws only, never takes input or accessibility focus. */
     private class ControlBorder(context: Context) : View(context) {
@@ -463,9 +456,9 @@ class FloatingBallService : Service() {
         private const val COLOR_STOPPED = 0xFF9CA3AF.toInt()
         private const val COLOR_FAILED = 0xFFEF4444.toInt()
 
-        /** The running service (cleared in onDestroy). */
+        /** The connected accessibility host's controller (cleared in onDestroy). */
         @SuppressLint("StaticFieldLeak")
-        @Volatile private var active: FloatingBallService? = null
+        @Volatile private var active: FloatingBallController? = null
 
         /** Runs [capture] (a picture of the user's screen) with the ball, capsule and border hidden. */
         suspend fun <T> withoutOverlays(capture: suspend () -> T): T {
@@ -473,9 +466,15 @@ class FloatingBallService : Service() {
             return s.hidingOverlays(capture)
         }
 
-        fun setEnabled(context: Context, on: Boolean) {
-            val i = Intent(context, FloatingBallService::class.java)
-            if (on && Settings.canDrawOverlays(context)) runCatching { context.startForegroundService(i) } else context.stopService(i)
-        }
     }
+}
+
+/** Dependencies the accessibility service pulls from Hilt without being an @AndroidEntryPoint. */
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+interface BallDependencies {
+    fun sessionStore(): SessionStore
+    fun settings(): SettingsRepository
+    fun capabilityHub(): CapabilityHub
+    fun agentScreen(): AgentScreen
 }

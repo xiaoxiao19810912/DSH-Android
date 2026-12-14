@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
+import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -13,6 +14,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.annotation.RequiresApi
+import dagger.hilt.android.EntryPointAccessors
 import io.github.jackwener.dsh.core.capability.Frame
 import io.github.jackwener.dsh.core.capability.UiElement
 import io.github.jackwener.dsh.core.capability.WheelItem
@@ -33,9 +35,38 @@ class DshAccessibilityService : AccessibilityService() {
     /** One shared thread for screenshot callbacks (a new executor per capture leaked a thread each time). */
     private val shotExecutor = Executors.newSingleThreadExecutor()
 
-    override fun onServiceConnected() { instance = this }
-    override fun onUnbind(intent: android.content.Intent?): Boolean { instance = null; return super.onUnbind(intent) }
-    override fun onDestroy() { if (instance === this) instance = null; shotExecutor.shutdown(); super.onDestroy() }
+    /** Accessibility overlay controller (ball, capsule, border); alive only while this service is connected. */
+    private var ball: FloatingBallController? = null
+
+    override fun onServiceConnected() {
+        instance = this
+        runCatching { startBall() }.onFailure { Log.w("DshAccessibility", "floating controller start failed", it) }
+    }
+
+    private fun startBall() {
+        if (ball != null) return
+        val deps = EntryPointAccessors.fromApplication(applicationContext, BallDependencies::class.java)
+        ball = FloatingBallController(this, deps.sessionStore(), deps.settings(), deps.capabilityHub(), deps.agentScreen())
+            .also { it.start() }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        ball?.onConfigurationChanged()
+    }
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        ball?.stop(); ball = null
+        instance = null
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        ball?.stop(); ball = null
+        if (instance === this) instance = null
+        shotExecutor.shutdown()
+        super.onDestroy()
+    }
     override fun onInterrupt() {}
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
@@ -202,7 +233,7 @@ class DshAccessibilityService : AccessibilityService() {
     suspend fun capture(displayId: Int = Display.DEFAULT_DISPLAY): Capture {
         if (Build.VERSION.SDK_INT < 30) return Capture(null, null)
         // DSH's own overlays (ball, status capsule, control border) never end up in a picture of the user's screen.
-        if (displayId == Display.DEFAULT_DISPLAY) return FloatingBallService.withoutOverlays { shot(displayId) }
+        if (displayId == Display.DEFAULT_DISPLAY) return FloatingBallController.withoutOverlays { shot(displayId) }
         return shot(displayId)
     }
 

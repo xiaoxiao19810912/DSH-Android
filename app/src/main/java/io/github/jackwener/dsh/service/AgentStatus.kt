@@ -24,7 +24,7 @@ sealed interface CapsuleStatus {
     data class Ended(val end: End) : CapsuleStatus
 }
 
-/** Status selection for the floating ball's capsule and the control border (FloatingBallService). */
+/** Status selection for the floating ball's capsule and the control border (FloatingBallController). */
 object AgentStatus {
     /** How long the capsule shows a turn's outcome before it collapses back into the ball. */
     const val ENDED_MS = 4_000L

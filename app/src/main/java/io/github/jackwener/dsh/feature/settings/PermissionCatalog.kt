@@ -109,7 +109,7 @@ object PermissionCatalog {
         PermissionItem("termux", "Termux 命令", "Termux commands", "在你自己的 Termux 里运行命令（termux_run）", "Run commands in your own Termux (termux_run)",
             setOf(ToolGroup.System), runtime = listOf(Termux.PERMISSION),
             check = { granted(it, Termux.PERMISSION) }, available = { termuxInstalled(it) }),
-        PermissionItem("overlay", "悬浮窗", "Display over other apps", "显示悬浮球", "Show the floating button",
+        PermissionItem("overlay", "悬浮窗", "Display over other apps", "显示虚拟屏状态栏", "Show the virtual screen status bar",
             emptySet(),
             check = { Settings.canDrawOverlays(it) },
             intent = { Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkgUri(it)) }),
@@ -121,7 +121,8 @@ object PermissionCatalog {
 
     private fun termuxInstalled(c: Context) = runCatching { c.packageManager.getPackageInfo(Termux.PACKAGE, 0); true }.getOrDefault(false)
 
-    private fun a11yEnabled(c: Context): Boolean {
+    /** Whether DSH's accessibility service is listed as enabled (it may still be connecting). */
+    fun a11yEnabled(c: Context): Boolean {
         val flat = Settings.Secure.getString(c.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
         return flat.contains(ComponentName(c, DshAccessibilityService::class.java).flattenToString())
     }

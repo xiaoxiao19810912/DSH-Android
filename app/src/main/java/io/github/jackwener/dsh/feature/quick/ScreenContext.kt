@@ -2,7 +2,7 @@ package io.github.jackwener.dsh.feature.quick
 
 import android.graphics.Bitmap
 import io.github.jackwener.dsh.service.DshAccessibilityService
-import io.github.jackwener.dsh.service.FloatingBallService
+import io.github.jackwener.dsh.service.FloatingBallController
 
 /** "What's on screen right now", captured at the moment the user summons the quick panel. */
 object ScreenContext {
@@ -31,7 +31,7 @@ object ScreenContext {
      */
     suspend fun captureScreen(): Boolean {
         val a11y = DshAccessibilityService.instance ?: return false
-        FloatingBallService.withoutOverlays {
+        FloatingBallController.withoutOverlays {
             captureFromAccessibility()
             attachShot(runCatching { a11y.capture().bitmap }.getOrNull())
         }
