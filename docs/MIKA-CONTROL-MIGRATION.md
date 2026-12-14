@@ -15,7 +15,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - 未创建版本 tag、未改 `versionCode/versionName`、未发 release；版本仍为 `0.3.11` debug。
 - 经用户明确允许，已于 2026-12-14 卸载正式版 `io.github.jackwener.dsh` 并安装本轮 debug 包（会丢 App 数据）。当前真机仍是 debug 包。
 - 产物：旧基线 `DSH-Android-Mika控制-调试-2026-12-14.apk`（`1479e869…`）、WIP `…-2026-12-15-WIP.apk`（`3fa5001d…`）、
-  PiP 包 `…-2026-12-15-PiP.apk`（`2506defe…`）、`…-LaunchGuard.apk`（`9b6c224f…`）、`…-Ownership.apk`（`10579198…`，旧 engine）、当前 `…-2026-12-15-ShotBudget.apk`（`088da8f4…`，06:52 构建，engine `0.2.2-rc.5-a524f44dd0b`；`IdleHold` `8e461130…`/`AskGuard` `c5db772b…`/`EngineHardline` `f0b8db3e…` 保留）。**最新包已装 Android 16 仿真机；真机仍是 `3fa5001d` 的旧 WIP，本轮未动真机。**
+  PiP 包 `…-2026-12-15-PiP.apk`（`2506defe…`）、`…-LaunchGuard.apk`（`9b6c224f…`）、`…-Ownership.apk`（`10579198…`，旧 engine）、当前 `…-2026-12-15-ShotCrop.apk`（`2e25426c…`，06:55 构建，engine `0.2.2-rc.5-a524f44dd0b`；`ShotBudget` `088da8f4…`/`IdleHold` `8e461130…`/`AskGuard` `c5db772b…` 保留）。**最新包已装 Android 16 仿真机；真机仍是 `3fa5001d` 的旧 WIP，本轮未动真机。**
 
 ## 已实现
 
@@ -126,11 +126,11 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 
 ### 自动化
 
-- 单元测试：`:app:testDebugUnitTest`（排除 host-broken `RemoteRuntimeTest`）**650 passed / 1 skipped / 0 failed**；
-  新增 `AgentPipSizingTest` 25 项、`AgentPipPrefsTest` 8 项、`AgentDisplayRecoveryTest` 的 `idleReleaseWaitsUntilDshIsInTheBackground`、`LaunchPolicyTest` 6 项（`screen=main` 冲突 + 跨会话 owner）、`AskConflictTest` 5 项（Approval/Question/Running/子代理/空闲）、`ScreenCaptureBudgetTest` 5 项（上限/去重/新回合/无 turn key/哈希）。
+- 单元测试：`:app:testDebugUnitTest`（排除 host-broken `RemoteRuntimeTest`）**655 passed / 1 skipped / 0 failed**；
+  新增 `AgentPipSizingTest` 25 项、`AgentPipPrefsTest` 8 项、`AgentDisplayRecoveryTest` 的 `idleReleaseWaitsUntilDshIsInTheBackground`、`LaunchPolicyTest` 6 项（`screen=main` 冲突 + 跨会话 owner）、`AskConflictTest` 5 项（Approval/Question/Running/子代理/空闲）、`ScreenCaptureBudgetTest` 5 项（上限/去重/新回合/无 turn key/哈希）、`ScreenCaptureCropTest` 5 项（裁剪/钳制/边界）。
 - JS：`node --test js/test/prompt.test.mjs js/test/experience.test.mjs` **14/14**；`hardline.test.mjs + prompt + guard-ask` 共 **112/112**（含 `display-move` 正反例、受限 `am` 允许例）。
 - **Engine 重建（2026-12-15 06:41）**：`js/build-engine.sh` 在 macOS bash 3.2 下因 `mapfile` 失败（且 Homebrew `tar` 链接的 liblzma 缺失，改用 `/usr/bin/tar` 的 PATH）；已把 `mapfile` 改为 `while read` 兼容（`2a1c1d3`），成功重建 engine `0.2.2-rc.5-a524f44dd0b`（sha256 `cbfb33c6…`），替换原先 `0.2.1-rc.5-a3222e7ad23` 的旧 bundle。**旧 LaunchGuard/Ownership APK 不含新提示词/hardline；只有当前 `EngineHardline` 包包含。**
-- 构建：`:app:assembleDebug -Pdsh.fetchShizuku=false` 成功；当前 APK `DSH-Android-Mika控制-调试-2026-12-15-ShotBudget.apk`（149,775,301 bytes，sha256 `088da8f406dbe090ea9f0deed8a601adfb5f7870343e71cea5a4d7c5ff3cae8b`，engine 同 `0.2.2-rc.5-a524f44dd0b`）；`IdleHold` `8e461130…`/`AskGuard` `c5db772b…`/`EngineHardline` `f0b8db3e…`/Ownership `10579198…`/LaunchGuard `9b6c224f…`/PiP `2506defe…` 保留。
+- 构建：`:app:assembleDebug -Pdsh.fetchShizuku=false` 成功；当前 APK `DSH-Android-Mika控制-调试-2026-12-15-ShotCrop.apk`（149,775,301 bytes，sha256 `2e25426cb64a7c60a6e8b98555a0482faea69c1d634aa0abc62f59cc72730da7`，engine 同 `0.2.2-rc.5-a524f44dd0b`）；`ShotBudget` `088da8f4…`/`IdleHold` `8e461130…`/`AskGuard` `c5db772b…`/`EngineHardline` `f0b8db3e…`/Ownership `10579198…`/LaunchGuard `9b6c224f…`/PiP `2506defe…` 保留。
 
 ### 真机（`b101ea52`，2026-12-14 基线，仍有效）
 
@@ -149,7 +149,8 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - **Ask 并发保护（`b148c7a`）**：`AskConflictTest` 5/5；**运行中+悬浮球 Ask 端到端通过（06:50）**：打开悬浮球后启动 `slow task`（mock 先 `load_tools` 再 sleep 45s，会话 `Thinking…`）→ 切到 Settings → 扇形点“Ask about this screen” → 3s 后回到同一个运行中会话，无新会话、无新 `dsh-agent`、Settings 未被搬走（`验收截图-2026-12-15-AskGuard仿真机/`）。仅验证 Running；Approval/Question 由单测覆盖；语音/打字/新对话入口未加同一拦截。
 - **IdleHold（`633e4a4`）**：`AgentDisplayRecoveryTest` 增加 `ownsUserTask=true` 不 idle 释放断言；单测 645/1 skipped/0 failed；`IdleHold` APK 已装仿真机、启动/无障碍 Bound 正常；真机 10 分钟实等未复跑；`fromUser` 屏幕长期保留的取舍见上。
 - **Ask 运行中 E2E（`b148c7a`，06:50）**：仿真机开悬浮球（Settings → General → Floating button）→ `slow task` 运行中（`Thinking…`）→ 扇形“Ask about this screen” → 回到同一运行中会话；无新会话/无虚拟屏/Settings 未搬；证据 `验收截图-2026-12-15-AskGuard仿真机/`。仅 Running；Approval/Question 单测覆盖。
-- **截图预算（`3dfbf9c`，06:52）**：`ScreenCaptureBudgetTest` 5/5；`ShotBudget` APK 已装仿真机；mock `dup capture` 集成下两次 `screen_capture` 正常返回图片（DSH 界面两次不同，未触发去重；上限未在 app 内造 4 次场景）；同回合重复帧/第 4 张的拒绝由单测覆盖；裁剪/牌面/guide 未做。
+- **截图预算（`3dfbf9c`，06:52）**：`ScreenCaptureBudgetTest` 5/5；`ShotBudget` APK 已装仿真机；mock `dup capture` 集成下两次 `screen_capture` 正常返回图片（DSH 界面两次不同，未触发去重；上限未在 app 内造 4 次场景）；同回合重复帧/第 4 张的拒绝由单测覆盖。
+- **截图裁剪（`67196c4`，06:55）**：mock `crop capture` 调 `screen_capture(x=0,y=400,width=1080,height=1000)` → `image 1080x1000 = screen 1080x2400 cropped to x=0, y=400... imageY*1.000 + 400`；`ScreenCaptureCropTest` 5/5；`ShotCrop` APK 已装仿真机；证据 `验收截图-2026-12-15-ShotCrop仿真机/`；未验真实模型是否主动使用裁剪。
 - 仿真机不能复现 HyperOS 后台启动/overlay alpha/语音/相机/真实模型；真实模型需 Key；虚拟屏 `screencap -d` 不可用。详见 `分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`。
 
 ## 变更文件速查
@@ -163,4 +164,4 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - 文档/提示：`AGENT-SCREEN-V2.md`、`ARCHITECTURE.md`、`plugin-guard/index.js`、`experience.js`
 - 测试：`UserAppHandoffTest.kt`、`ScreenControlGateTest.kt`、`CapabilityListTest.kt`、`PermissionCatalogTest.kt`、`AgentPipSizingTest.kt`（新）、`AgentPipPrefsTest.kt`（新）、`AgentDisplayRecoveryTest.kt`（补）、JS prompt/experience tests
 - 2026-12-15 报告/证据：`分析-斗地主任务-2026-12-15/分析报告.md`、`分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`、`验收截图-2026-12-15-PiP仿真机/`、`验收截图-2026-12-15-LaunchGuard仿真机/`、`验收截图-2026-12-15-Camera仿真机/`、`验收截图-2026-12-15-Ownership仿真机/`
-- 2026-12-15 新增：`ActivityLauncher.kt`（`agentTaskOwnerOf`/`confirm` on display 0/`app_on_agent_screen`/`app_on_other_agent_screen`）、`AgentScreen.kt`（`agentTaskOwner`/`take_user_app` 跨会话拒绝）、`LaunchPolicyTest.kt`、`Tool.kt`/`AppTools.kt`（app_launch 说明）、`plugin-guard/index.js`（display moves/timed apps 护栏）、`plugin-guard/hardline.js`（display-move 硬拦截）、`js/test/prompt.test.mjs`、`js/test/hardline.test.mjs`、`js/build-engine.sh`（macOS bash 3.2 兼容）、`FloatingBallController.kt`/`AgentStatus.kt`（Ask 活跃会话拦截）、`strings_capsule_arc.xml`（三语 busy 文案）、`AskConflictTest.kt`、`AgentScreen.kt`（`fromUser` 不 idle 交还）、`ScreenCaptureBudget.kt`/`ScreenTools.kt`（每回合截屏上限+去重）、`ScreenCaptureBudgetTest.kt`
+- 2026-12-15 新增：`ActivityLauncher.kt`（`agentTaskOwnerOf`/`confirm` on display 0/`app_on_agent_screen`/`app_on_other_agent_screen`）、`AgentScreen.kt`（`agentTaskOwner`/`take_user_app` 跨会话拒绝）、`LaunchPolicyTest.kt`、`Tool.kt`/`AppTools.kt`（app_launch 说明）、`plugin-guard/index.js`（display moves/timed apps 护栏）、`plugin-guard/hardline.js`（display-move 硬拦截）、`js/test/prompt.test.mjs`、`js/test/hardline.test.mjs`、`js/build-engine.sh`（macOS bash 3.2 兼容）、`FloatingBallController.kt`/`AgentStatus.kt`（Ask 活跃会话拦截）、`strings_capsule_arc.xml`（三语 busy 文案）、`AskConflictTest.kt`、`AgentScreen.kt`（`fromUser` 不 idle 交还）、`ScreenCaptureBudget.kt`/`ScreenTools.kt`（每回合截屏上限+去重+可选裁剪）、`ScreenCaptureBudgetTest.kt`、`ScreenCaptureCropTest.kt`
