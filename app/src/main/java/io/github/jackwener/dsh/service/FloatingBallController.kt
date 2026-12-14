@@ -15,6 +15,7 @@ import android.hardware.input.InputManager
 import android.os.Build
 import android.os.SystemClock
 import android.text.TextUtils
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -37,6 +38,7 @@ import io.github.jackwener.dsh.core.capability.CapabilityHub
 import io.github.jackwener.dsh.core.capability.LiveCall
 import io.github.jackwener.dsh.core.data.SettingsRepository
 import io.github.jackwener.dsh.core.platform.ActivityStarts
+import io.github.jackwener.dsh.core.platform.DeviceShell
 import io.github.jackwener.dsh.core.session.Block
 import io.github.jackwener.dsh.core.session.RowStatus
 import io.github.jackwener.dsh.core.session.SessionStore
@@ -75,6 +77,7 @@ class FloatingBallController(
     private val settings: SettingsRepository,
     private val hub: CapabilityHub,
     private val agentScreen: AgentScreen,
+    private val shell: DeviceShell,
 ) {
     private var started = false
     /** The user's floatingBall setting; the accessibility service exists even while the ball is off. */
@@ -424,7 +427,10 @@ class FloatingBallController(
                 Toast.makeText(service, R.string.ball_screen_needs_a11y, Toast.LENGTH_SHORT).show()
                 return@launch open()
             }
-            ActivityStarts.start(service, Intent(service, QuickActivity::class.java).putExtra(QuickActivity.EXTRA_SCREEN, true))
+            launch(
+                Intent(service, QuickActivity::class.java).putExtra(QuickActivity.EXTRA_SCREEN, true),
+                amStart(QUICK_ACTIVITY, QuickActivity.EXTRA_SCREEN to true),
+            )
         }
     }
 
@@ -501,7 +507,10 @@ class FloatingBallController(
             go(TapTargets.ball(store.status.value, capsuleSession, QuickActivity.panelSession(service)))
         }
         items += FloatingBallArc.Item(service.getString(R.string.ball_arc_new_chat), R.drawable.dsw_new_chat_outline) {
-            ActivityStarts.start(service, Intent(service, MainActivity::class.java).putExtra(MainActivity.EXTRA_NEW_SESSION, true))
+            launch(
+                Intent(service, MainActivity::class.java).putExtra(MainActivity.EXTRA_NEW_SESSION, true),
+                amStart(MAIN_ACTIVITY, MainActivity.EXTRA_NEW_SESSION to true),
+            )
         }
         items += FloatingBallArc.Item(service.getString(R.string.ball_arc_hide), R.drawable.dsw_eye_off_outline, FloatingBallArc.Tone.Quiet) {
             scope.launch { runCatching { settings.setFloatingBall(false) } }
@@ -536,12 +545,59 @@ class FloatingBallController(
         return true
     }
 
-    private fun go(target: TapTarget) = ActivityStarts.start(service, when (target) {
-        is TapTarget.Conversation -> Intent(service, MainActivity::class.java).putExtra(MainActivity.EXTRA_SESSION, target.sessionId)
-        is TapTarget.Panel -> Intent(service, QuickActivity::class.java).apply { target.sessionId?.let { putExtra(QuickActivity.EXTRA_SESSION, it) } }
-    })
+    private fun go(target: TapTarget) {
+        val session = when (target) {
+            is TapTarget.Conversation -> target.sessionId
+            is TapTarget.Panel -> target.sessionId
+        }
+        val isConversation = target is TapTarget.Conversation
+        val intent = if (isConversation) {
+            Intent(service, MainActivity::class.java).putExtra(MainActivity.EXTRA_SESSION, session)
+        } else {
+            Intent(service, QuickActivity::class.java).apply { session?.let { putExtra(QuickActivity.EXTRA_SESSION, it) } }
+        }
+        val command = if (isConversation) {
+            amStart(MAIN_ACTIVITY, MainActivity.EXTRA_SESSION to (session ?: return))
+        } else {
+            amStart(QUICK_ACTIVITY, *listOfNotNull(session?.let { QuickActivity.EXTRA_SESSION to it }).toTypedArray())
+        }
+        launch(intent, command)
+    }
 
-    private fun openVoice() = ActivityStarts.start(service, Intent(service, QuickActivity::class.java).putExtra(QuickActivity.EXTRA_VOICE, true))
+    private fun openVoice() = launch(
+        Intent(service, QuickActivity::class.java).putExtra(QuickActivity.EXTRA_VOICE, true),
+        amStart(QUICK_ACTIVITY, QuickActivity.EXTRA_VOICE to true),
+    )
+
+    /**
+     * Start an activity from a floating overlay. HyperOS (seen on Xiaomi Android 17) aborts even the
+     * PendingIntent background-start path with "Abort background activity starts from <uid>", so the
+     * shortcuts would silently do nothing. When a shell channel is ready (Shizuku or paired ADB), use
+     * uid 2000 `am start`; fall back to [ActivityStarts] when no shell is available.
+     */
+    private fun launch(intent: Intent, command: String) {
+        scope.launch {
+            val started = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!shell.available()) return@runCatching false
+                    val result = shell.exec(command)
+                    if (result.code != 0) Log.w(TAG, "shell am start failed (code=${result.code}): ${result.output.take(200)}")
+                    result.code == 0
+                }.getOrElse { Log.w(TAG, "shell am start failed", it); false }
+            }
+            if (!started) ActivityStarts.start(service, intent)
+        }
+    }
+
+    private fun amStart(component: String, vararg extras: Pair<String, Any>): String = buildString {
+        append("am start -n ").append(component)
+        extras.forEach { (key, value) ->
+            if (value is Boolean) append(" --ez ").append(key).append(' ').append(value)
+            else append(" --es ").append(key).append(' ').append(shellQuote(value.toString()))
+        }
+    }
+
+    private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
     fun stop() {
         destroyed = true
@@ -581,6 +637,9 @@ class FloatingBallController(
     }
 
     companion object {
+        private const val TAG = "FloatingBall"
+        private const val MAIN_ACTIVITY = "io.github.jackwener.dsh/.MainActivity"
+        private const val QUICK_ACTIVITY = "io.github.jackwener.dsh/.feature.quick.QuickActivity"
         private const val SHOT_HIDE_MS = 120L
         private const val CAPSULE_FILL = 0xE60F1115.toInt()
         private const val COLOR_WORKING = 0xFF4176E6.toInt()
@@ -610,4 +669,5 @@ interface BallDependencies {
     fun settings(): SettingsRepository
     fun capabilityHub(): CapabilityHub
     fun agentScreen(): AgentScreen
+    fun deviceShell(): DeviceShell
 }

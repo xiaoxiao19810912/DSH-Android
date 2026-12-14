@@ -46,7 +46,7 @@ class DshAccessibilityService : AccessibilityService() {
     private fun startBall() {
         if (ball != null) return
         val deps = EntryPointAccessors.fromApplication(applicationContext, BallDependencies::class.java)
-        ball = FloatingBallController(this, deps.sessionStore(), deps.settings(), deps.capabilityHub(), deps.agentScreen())
+        ball = FloatingBallController(this, deps.sessionStore(), deps.settings(), deps.capabilityHub(), deps.agentScreen(), deps.deviceShell())
             .also { it.start() }
     }
 
