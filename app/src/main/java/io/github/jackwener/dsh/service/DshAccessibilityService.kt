@@ -227,6 +227,16 @@ class DshAccessibilityService : AccessibilityService() {
 
     suspend fun screenshot(displayId: Int = Display.DEFAULT_DISPLAY): Bitmap? = capture(displayId).bitmap
 
+    /**
+     * Screenshot without temporarily hiding DSH's overlay windows. The virtual-display status bar
+     * mirrors the real status bar from the main display; hiding the ball every few seconds just for
+     * that snapshot would flicker. Callers must crop/ignore areas they do not need.
+     */
+    suspend fun rawScreenshot(displayId: Int = Display.DEFAULT_DISPLAY): Bitmap? {
+        if (Build.VERSION.SDK_INT < 30) return null
+        return shot(displayId).bitmap
+    }
+
     /** Screenshot plus the failure code (ERROR_TAKE_SCREENSHOT_SECURE_WINDOW = FLAG_SECURE on Android 14+). */
     class Capture(val bitmap: Bitmap?, val errorCode: Int?)
 

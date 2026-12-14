@@ -122,7 +122,10 @@ private fun ConversationPane(vm: HomeViewModel, onMenu: () -> Unit, onSettings: 
     val view by vm.view.collectAsStateWithLifecycle()
     val prefill by vm.prefill.collectAsStateWithLifecycle()
     val lineage by vm.lineage.collectAsStateWithLifecycle()
+    val listenReq by vm.listenRequest.collectAsStateWithLifecycle()
+    val focusReq by vm.focusRequest.collectAsStateWithLifecycle()
     val composer = rememberComposerState(live.sessionId)
+    LaunchedEffect(focusReq) { if (focusReq > 0) composer.focusRequest++ }
     // 编辑 / 重试 / 从这里分叉 (#2): each makes a new conversation (dsh's fork), shown right away.
     val actions = remember(vm, composer) {
         MessageActions(
@@ -169,7 +172,7 @@ private fun ConversationPane(vm: HomeViewModel, onMenu: () -> Unit, onSettings: 
             AnimatedContent(Triple(view, empty, live.sessionId), transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "pane") { (v, isEmpty, sid) ->
                 when {
                     v == SessionView.Trajectory -> TrajectoryView(vm)
-                    isEmpty -> EmptyHero(vm, composer, settings, live, conv, onAutomation, onSettings)
+                    isEmpty -> EmptyHero(vm, composer, settings, live, conv, onAutomation, onSettings, listenReq)
                     // One list state per session, so positions never leak across sessions.
                     else -> streams.SaveableStateProvider("chat/$sid") {
                         // Freeze outgoing pane's snapshot during crossfade so switching sessions never overwrites its saved scroll state (#76).
@@ -184,7 +187,7 @@ private fun ConversationPane(vm: HomeViewModel, onMenu: () -> Unit, onSettings: 
             }
             if (view == SessionView.Chat) agentDisplay?.let { AgentPip(vm, it, screenControl, Modifier.fillMaxSize()) }
         }
-        if (!empty && view == SessionView.Chat) BottomDock(vm, composer, settings, live, conv, onAutomation, onSettings)
+        if (!empty && view == SessionView.Chat) BottomDock(vm, composer, settings, live, conv, onAutomation, onSettings, listenReq)
         else if (view == SessionView.Trajectory) {
             // Trajectory has no composer: keep the run stoppable from here.
             if (live.running) Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(8.dp), contentAlignment = Alignment.Center) {
@@ -198,7 +201,7 @@ private fun ConversationPane(vm: HomeViewModel, onMenu: () -> Unit, onSettings: 
 
 /** dsh EmptyHero: centered whale + 探索未至之境 + 预览版 pill, composer below. No suggestion chips. */
 @Composable
-private fun EmptyHero(vm: HomeViewModel, composer: ComposerState, settings: Settings, live: SessionLive, conv: Conversation, onAutomation: () -> Unit, onSettings: (String?) -> Unit) {
+private fun EmptyHero(vm: HomeViewModel, composer: ComposerState, settings: Settings, live: SessionLive, conv: Conversation, onAutomation: () -> Unit, onSettings: (String?) -> Unit, listenRequest: Int = 0) {
     val c = Dsh.colors
     Column(Modifier.fillMaxSize().imePadding().navigationBarsPadding().padding(horizontal = 8.dp).padding(bottom = 32.dp),
         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -214,18 +217,18 @@ private fun EmptyHero(vm: HomeViewModel, composer: ComposerState, settings: Sett
             Text(stringResource(R.string.remote_hero, h.name), Modifier.padding(top = 8.dp), style = DshType.xs13, color = c.labelTertiary)
         }
         Spacer(Modifier.height(28.dp))
-        ComposerSlot(vm, composer, settings, live, conv, hero = true, onAutomation = onAutomation, onManageModes = { onSettings("Modes") })
+        ComposerSlot(vm, composer, settings, live, conv, hero = true, onAutomation = onAutomation, onManageModes = { onSettings("Modes") }, listenRequest = listenRequest)
     }
 }
 
 /** Bottom dock: [todo dock | queue dock] above the composer slot (approval ▸ permission ▸ question ▸ composer). */
 @Composable
-private fun BottomDock(vm: HomeViewModel, composer: ComposerState, settings: Settings, live: SessionLive, conv: Conversation, onAutomation: () -> Unit, onSettings: (String?) -> Unit) {
+private fun BottomDock(vm: HomeViewModel, composer: ComposerState, settings: Settings, live: SessionLive, conv: Conversation, onAutomation: () -> Unit, onSettings: (String?) -> Unit, listenRequest: Int = 0) {
     Column(Modifier.fillMaxWidth().imePadding().navigationBarsPadding().padding(bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (live.running) TodoDock(conv.todos, writtenThisTurn = conv.turns.lastOrNull()?.let { it.status == io.github.jackwener.dsh.core.session.TurnStatus.Running && it.todos != null } == true)
         QueueDock(live.queue, onEdit = { q -> vm.removeQueued(q.id); composer.text = q.text }, onDelete = { vm.removeQueued(it.id) }, onSendNow = { vm.sendQueuedNow(it.id) })
         Box(Modifier.padding(horizontal = 8.dp)) { ComposerSlot(vm, composer, settings, live, conv, hero = false, onAutomation = onAutomation, onManageModes = { onSettings("Modes") },
-            onPrices = { onSettings("Model") }) }
+            onPrices = { onSettings("Model") }, listenRequest = listenRequest) }
     }
 }
 
@@ -291,8 +294,10 @@ fun ComposerSlot(vm: ConversationController, composer: ComposerState, settings: 
     val cardShown = live.takeover != null || live.permission != null || live.approval != null || live.question != null
     // A summon can land just before the panel switches to its recent session (a new composer, so a new
     // VoiceInput): a request taken in the last moment is replayed on the new one.
-    var handled by remember { mutableIntStateOf(0) }
-    var handledAt by remember { mutableLongStateOf(0L) }
+    // Keyed by session: a Talk request may be consumed by the outgoing composer just before
+    // newSession() swaps in a fresh one; the new composer must still see it.
+    var handled by remember(live.sessionId) { mutableIntStateOf(0) }
+    var handledAt by remember(live.sessionId) { mutableLongStateOf(0L) }
     LaunchedEffect(listenRequest, voice) {
         val now = android.os.SystemClock.uptimeMillis()
         val replay = listenRequest == handled && listenRequest > 0 && now - handledAt < 1500

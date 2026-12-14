@@ -500,17 +500,14 @@ class FloatingBallController(
             }
         }
         items += FloatingBallArc.Item(service.getString(R.string.ball_arc_ask_screen), R.drawable.dsw_camera_outline, FloatingBallArc.Tone.Primary) {
-            sendScreen()
+            openAskScreen()
         }
         items += FloatingBallArc.Item(service.getString(R.string.ball_arc_talk), R.drawable.dsw_microphone_outline) { openVoice() }
         items += FloatingBallArc.Item(service.getString(R.string.ball_arc_type), R.drawable.dsw_keyboard_outline) {
-            go(TapTargets.ball(store.status.value, capsuleSession, QuickActivity.panelSession(service)))
+            openMainComposer(MainActivity.COMPOSER_TYPE)
         }
         items += FloatingBallArc.Item(service.getString(R.string.ball_arc_new_chat), R.drawable.dsw_new_chat_outline) {
-            launch(
-                Intent(service, MainActivity::class.java).putExtra(MainActivity.EXTRA_NEW_SESSION, true),
-                amStart(MAIN_ACTIVITY, MainActivity.EXTRA_NEW_SESSION to true),
-            )
+            openMainNewChat()
         }
         items += FloatingBallArc.Item(service.getString(R.string.ball_arc_hide), R.drawable.dsw_eye_off_outline, FloatingBallArc.Tone.Quiet) {
             scope.launch { runCatching { settings.setFloatingBall(false) } }
@@ -564,10 +561,48 @@ class FloatingBallController(
         launch(intent, command)
     }
 
-    private fun openVoice() = launch(
-        Intent(service, QuickActivity::class.java).putExtra(QuickActivity.EXTRA_VOICE, true),
-        amStart(QUICK_ACTIVITY, QuickActivity.EXTRA_VOICE to true),
+    private fun openVoice() = openMainComposer(MainActivity.COMPOSER_VOICE)
+
+    private fun openMainNewChat() = launch(
+        Intent(service, MainActivity::class.java).putExtra(MainActivity.EXTRA_NEW_SESSION, true),
+        amStart(MAIN_ACTIVITY, MainActivity.EXTRA_NEW_SESSION to true),
     )
+
+    /** Talk/Type open DSH itself on a fresh chat, with the voice listener or keyboard ready. */
+    private fun openMainComposer(mode: String) = launch(
+        Intent(service, MainActivity::class.java)
+            .putExtra(MainActivity.EXTRA_NEW_SESSION, true)
+            .putExtra(MainActivity.EXTRA_COMPOSER, mode),
+        amStart(MAIN_ACTIVITY, MainActivity.EXTRA_NEW_SESSION to true, MainActivity.EXTRA_COMPOSER to mode),
+    )
+
+    /**
+     * Mika's "Ask about this screen", mapped to DSH's own model: move the app the user is looking
+     * at onto a fresh conversation's agent virtual screen, bring DSH forward on that conversation
+     * (the PiP then shows the app), and focus the composer for the question. If the current screen
+     * has no movable app (home, DSH, a system page), open a fresh chat and say so.
+     */
+    private fun openAskScreen() {
+        scope.launch {
+            val id = store.newSessionId()
+            val result = runCatching { agentScreen.takeUserApp(id) }.getOrNull()
+            when (result) {
+                is AgentScreen.TakeUserAppResult.Moved, is AgentScreen.TakeUserAppResult.Relaunched -> {
+                    launch(
+                        Intent(service, MainActivity::class.java)
+                            .putExtra(MainActivity.EXTRA_SESSION, id)
+                            .putExtra(MainActivity.EXTRA_COMPOSER, MainActivity.COMPOSER_TYPE),
+                        amStart(MAIN_ACTIVITY, MainActivity.EXTRA_SESSION to id, MainActivity.EXTRA_COMPOSER to MainActivity.COMPOSER_TYPE),
+                    )
+                }
+                else -> {
+                    runCatching { agentScreen.release(id) }
+                    Toast.makeText(service, R.string.ball_arc_ask_no_app, Toast.LENGTH_LONG).show()
+                    openMainComposer(MainActivity.COMPOSER_TYPE)
+                }
+            }
+        }
+    }
 
     /**
      * Start an activity from a floating overlay. HyperOS (seen on Xiaomi Android 17) aborts even the

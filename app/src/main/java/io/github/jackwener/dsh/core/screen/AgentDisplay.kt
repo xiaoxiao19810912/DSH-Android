@@ -96,6 +96,31 @@ class AgentDisplay(width: Int, height: Int) {
     fun latestFrameAt(): Long? = synchronized(lock) { latestAt.takeIf { latest != null } }
 
     /**
+     * Average luma (0..255) of the app content just below the status bar, used to choose light/dark
+     * mirrored status-bar icons. The status bar window itself is part of [latest], so sample below
+     * [barHeight] instead of at the very top. Returns 128 before any frame.
+     */
+    fun topLuma(barHeight: Int): Int = synchronized(lock) {
+        val bmp = latest ?: return@synchronized 128
+        if (bmp.isRecycled) return@synchronized 128
+        val y0 = (barHeight + 8).coerceAtMost(bmp.height - 1)
+        val y1 = (barHeight + 40).coerceAtMost(bmp.height)
+        var sum = 0L
+        var n = 0
+        for (i in 0 until 16) {
+            val x = i * (bmp.width - 1) / 15
+            var y = y0
+            while (y < y1) {
+                val p = bmp.getPixel(x, y)
+                sum += ((p shr 16 and 0xff) * 299 + (p shr 8 and 0xff) * 587 + (p and 0xff) * 114) / 1000
+                n++
+                y += 8
+            }
+        }
+        if (n == 0) 128 else (sum / n).toInt()
+    }
+
+    /**
      * Stop producing frames. Call after the shell released the VirtualDisplay (closing the
      * producer first avoids a frame arriving into a closed reader); idempotent.
      */

@@ -12,4 +12,5 @@
     <string name="ball_arc_hide">Скрыть</string>
     <string name="ball_arc_collapse">Свернуть</string>
     <string name="ball_arc_hide_toast">Плавающая кнопка скрыта. Включите её снова в настройках DSH.</string>
+    <string name="ball_arc_ask_no_app">На текущем экране нет приложения, которое можно перенести на виртуальный экран (рабочий стол или сам DSH); открыт новый чат</string>
 </resources>

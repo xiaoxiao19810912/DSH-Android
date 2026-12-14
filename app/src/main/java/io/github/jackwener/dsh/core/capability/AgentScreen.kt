@@ -198,7 +198,7 @@ class AgentScreen @Inject constructor(
         val s = Slot(created.id, flagsOf(created.id))
         s.agentDisplay = created.display
         slots[key(sessionId)] = s
-        s.statusBar = attachStatusBar(created.id)
+        s.statusBar = attachStatusBar(created.id, created.display)
         publish()
         created.id
     }
@@ -298,7 +298,7 @@ class AgentScreen @Inject constructor(
         s.agentDisplay = created.display
         s.flags = flagsOf(id)
         s.statusBar?.remove()
-        s.statusBar = attachStatusBar(id)
+        s.statusBar = attachStatusBar(id, created.display)
         publish()
         val stuck = carried.filterNot { move(it.taskId, id) }
         // Content left on the old display goes with it (DESTROY_CONTENT_ON_REMOVAL); relaunched below.
@@ -662,12 +662,23 @@ class AgentScreen @Inject constructor(
     }
 
     /** A real window on the agent display so screenshots include the time/battery bar. */
-    private suspend fun attachStatusBar(displayId: Int): StatusBarWindow? {
+    private suspend fun attachStatusBar(displayId: Int, display: AgentDisplay?): StatusBarWindow? {
         val m = displayMetrics(displayId) ?: return null
         // WindowManager.addView/removeView must run on the main thread; tools call ensure() from a
         // worker. Mika-dev notes the same constraint (RunPhoneStage.kt: status bar attach on Main).
         return withContext(Dispatchers.Main.immediate) {
-            StatusBarWindows.attach(context, displayId, m.widthPixels, m.heightPixels)
+            StatusBarWindows.attach(
+                context, displayId, m.widthPixels, m.heightPixels,
+                // Mirror the real status bar icons from the main display. Only capture while DSH
+                // itself is in front: then the ball/card are hidden and the main status bar is the
+                // system bar (not another app's edge-to-edge header that would pollute the mask).
+                mirror = {
+                    val a11y = DshAccessibilityService.instance
+                    if (a11y != null && a11y.packageOn(Display.DEFAULT_DISPLAY) == context.packageName) a11y.rawScreenshot() else null
+                },
+                // Tint dark on light app content, white on dark, matching a real status bar.
+                topLuma = { barHeight -> display?.topLuma(barHeight) ?: 128 },
+            )
         }
     }
 

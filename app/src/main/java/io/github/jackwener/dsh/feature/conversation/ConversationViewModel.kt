@@ -254,6 +254,14 @@ class HomeViewModel @Inject constructor(
     val hosts: StateFlow<List<RemoteHost>> = remoteHosts.hosts.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val remoteStates: StateFlow<Map<String, RemoteState>> = remotes.states
 
+    /** One-shot requests from MainActivity (floating shortcut "talk" / "type") consumed by HomeScreen. */
+    private val _listenRequest = MutableStateFlow(0)
+    val listenRequest: StateFlow<Int> = _listenRequest
+    private val _focusRequest = MutableStateFlow(0)
+    val focusRequest: StateFlow<Int> = _focusRequest
+    fun requestListen() { _listenRequest.value++ }
+    fun requestComposerFocus() { _focusRequest.value++ }
+
     init {
         viewModelScope.launch {
             remoteHosts.workspace.collect { ws ->

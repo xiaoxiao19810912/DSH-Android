@@ -88,6 +88,8 @@ class MainActivity : ComponentActivity() {
     private var pendingNew by mutableStateOf(false)
     /** Settings section to open (EXTRA_SECTION, e.g. the quick panel's 登录 / 添加 API Key / 打开自检). */
     private var pendingSection by mutableStateOf<String?>(null)
+    /** One-shot composer mode from the floating shortcuts: voice or type. */
+    private var pendingComposer by mutableStateOf<String?>(null)
     private var navReady by mutableStateOf(false)
 
     /** Android 10–12: the in-app language (AppLanguage); 13+ does it itself. */
@@ -102,6 +104,7 @@ class MainActivity : ComponentActivity() {
             pendingSession = sessionOf(intent)
             pendingSection = intent.getStringExtra(EXTRA_SECTION)
             pendingNew = intent.getBooleanExtra(EXTRA_NEW_SESSION, false)
+            pendingComposer = intent.getStringExtra(EXTRA_COMPOSER)
         }
         handleAppLink(intent)
         if (savedInstanceState == null) handleExtensionShare(intent)
@@ -145,6 +148,7 @@ class MainActivity : ComponentActivity() {
         pendingSession = sessionOf(intent)
         pendingSection = intent.getStringExtra(EXTRA_SECTION)
         pendingNew = intent.getBooleanExtra(EXTRA_NEW_SESSION, false)
+        pendingComposer = intent.getStringExtra(EXTRA_COMPOSER)
         handleAppLink(intent)
         handleExtensionShare(intent)
     }
@@ -201,6 +205,14 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(pendingNew) {
             if (pendingNew) { home.newSession(null); nav.toHome(); pendingNew = false }
         }
+        // Composer mode goes after new/open: the HomeScreen composer for the destination session must exist.
+        LaunchedEffect(pendingComposer) {
+            when (pendingComposer) {
+                COMPOSER_VOICE -> home.requestListen()
+                COMPOSER_TYPE -> home.requestComposerFocus()
+            }
+            pendingComposer = null
+        }
         LaunchedEffect(pendingSection) {
             // Ignored during onboarding (home is not on the stack yet), as before.
             pendingSection?.let { sec -> pendingSection = null; nav.openSettings(sec) }
@@ -243,5 +255,9 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_OPEN_RUNNING = "open_running"
         /** Open home on a new conversation (the 新会话 app shortcut). */
         const val EXTRA_NEW_SESSION = "new_session"
+        /** One-shot composer mode from the floating shortcuts: "voice" starts listening, "type" opens the keyboard. */
+        const val EXTRA_COMPOSER = "composer"
+        const val COMPOSER_VOICE = "voice"
+        const val COMPOSER_TYPE = "type"
     }
 }
