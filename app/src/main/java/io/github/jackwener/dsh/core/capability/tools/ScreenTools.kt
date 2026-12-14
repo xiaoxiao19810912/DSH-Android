@@ -86,6 +86,8 @@ class ScreenTools @Inject constructor(
         @Volatile var reads = 0
         @Volatile var ocr: List<OcrLine> = emptyList()
         @Volatile var lastPackage: String? = null
+        /** Per-turn screenshot budget + identical-image suppression for this conversation/display. */
+        val captures = ScreenCaptureBudget()
     }
     private val views = ConcurrentHashMap<String, View>()
     private fun view(call: CallContext, d: Int) = views.getOrPut("${call.sessionId.substringBefore('/')}|$d") { View() }
@@ -452,6 +454,20 @@ class ScreenTools @Inject constructor(
                     b
                 }
                 val img = Images.encode(bmp)
+                // Cap screenshots per turn and do not resend an identical image: game/visual loops
+                // otherwise burn the turn timer and context (2026-12-15 斗地主: 14 captures + OCR).
+                val turnKey = runCatching {
+                    sessions.get().state(call.sessionId.substringBefore('/')).value.runStartedAt
+                }.getOrNull()
+                val decision = view(call, d).captures.decide(turnKey, captureHash(img.bytes))
+                if (decision != CaptureDecision.Send) {
+                    return ToolResult.text(when (decision) {
+                        CaptureDecision.Duplicate -> "Same image as the previous screen_capture in this turn; not sending it again. " +
+                            "Use the previous image or screen_read, or act on the screen and capture again after it changes."
+                        else -> "Screenshot limit reached for this turn (3 images). Use the images already sent and screen_read; " +
+                            "finish the turn and continue in a new message if you still need a fresh screenshot."
+                    })
+                }
                 val k = bmp.width.toFloat() / img.width
                 val caption = (if (img.width == bmp.width) "image ${img.width}x${img.height} = screen pixels"
                     else "image ${img.width}x${img.height} = screen ${bmp.width}x${bmp.height} scaled ${"%.3f".format(1 / k)}. " +
