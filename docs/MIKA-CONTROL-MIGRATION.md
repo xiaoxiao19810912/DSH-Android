@@ -11,7 +11,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - 代码提交：`4183fef`（模型工具/接管）、`bf66333`（申请控制/小窗/无障碍宿主/状态栏）、`80af7cf`、`8bc9172`（文档与收尾）、
   `08f02bb`（App 进程帧管线 + 状态栏主线程修复 + 无障碍判定修复）、`937edac`（Mika 胶囊 UI / 扇形菜单 / 手指控制 / 卡片）、
   `4058982`（浮层启动 Activity 的 shell 回退）、`5b377f4`（扇形入口切 DSH 主界面 + 状态栏镜像真机，WIP）、
-  `99caaa3`（PiP 全区域拖动/缩放记忆/放大还原 + 空闲释放前台保护 + 语音目标会话）、`2149646`（文档同步）。
+  `99caaa3`（PiP 全区域拖动/缩放记忆/放大还原 + 空闲释放前台保护 + 语音目标会话）、`2149646`、`27495d8`（文档同步）。
 - 未创建版本 tag、未改 `versionCode/versionName`、未发 release；版本仍为 `0.3.11` debug。
 - 经用户明确允许，已于 2026-12-14 卸载正式版 `io.github.jackwener.dsh` 并安装本轮 debug 包（会丢 App 数据）。当前真机仍是 debug 包。
 - 产物：旧基线 `DSH-Android-Mika控制-调试-2026-12-14.apk`（`1479e869…`）、WIP `…-2026-12-15-WIP.apk`（`3fa5001d…`）、
