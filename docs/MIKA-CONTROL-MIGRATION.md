@@ -84,7 +84,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - **扇形入口是 DSH 映射版**：仅“状态、问这一屏、说话、打字、新对话、隐藏”，未搬 Mika 的常用任务/收藏、小应用、语音通话、教 Mika、打开 Mika 及入口自定义/排序/拖拽；隐藏会关闭悬浮球设置，需在 DSH 设置重新开启。
 - **无流式多指输入**：用户控制通过无障碍手势或 shell `input -d` 发出点击/拖动；Mika 的 AIDL 流式多指/按压通道未迁入。
 - **无横竖屏/分栏 resize**：DSH 仍按主屏尺寸建固定虚拟屏；Mika 的 `resizeScreen`、两栏调整未迁入（PiP 自身可缩放，虚拟屏分辨率不变）。
-- **相机/麦克风**：采用目标 App 自带的相机/权限界面；DSH 不注入伪造相机画面、不新增 CAMERA 权限。**未实现小窗“权限帮助”按钮**（Shizuku `pm grant` 仅对顶层包、显式点击）；目标 App 缺 `CAMERA`/`RECORD_AUDIO` 时走它自己的权限弹窗。**仿真机已验部分**：Camera2 在 dsh-agent 虚拟屏打开，Manual 触摸把其首次引导推进到自身定位权限弹窗（`验收截图-2026-12-15-Camera仿真机/`）；真实相机预览/拍照/录像/麦克风录音与真机未验。
+- **相机/麦克风**：采用目标 App 自带的相机/权限界面；DSH 不注入伪造相机画面、不新增 CAMERA 权限。**未实现小窗“权限帮助”按钮**（Shizuku `pm grant` 仅对顶层包、显式点击）；目标 App 缺 `CAMERA`/`RECORD_AUDIO` 时走它自己的权限弹窗。**仿真机已验证主路径**：Camera2 在 dsh-agent 虚拟屏打开，Manual 触摸推进自身引导/定位权限，允许定位后**相机预览正常**、点快门后缩略图出现，并在 `/sdcard/DCIM/Camera` 生成 JPEG（`IMG_20261215_063554/063603.jpg`）；DSH 不注入假相机、不新增 CAMERA 权限。录像/麦克风录音、真机相机与权限帮助按钮仍未验（`验收截图-2026-12-15-Camera仿真机/`）。
 - **状态栏**：2026-12-15 起改为镜像主屏真实状态栏（时间、通知、5G/Wi-Fi、电池、充电；自适应深浅图标）。仍不是 SystemUI、无 insets；彩色通知图标单色化、时间最多滞后 5s；DSH 后台时保留旧镜像/回退。
 - **空闲交还残留**：DSH 退后台后 10 分钟，`fromUser` 任务仍会被 `release` 搬回主屏并置前；需后续不置前/确认策略。
 - **跨会话/同包互斥（剩余 P0）**：同一 App/任务仍可被两个会话同时操作（2026-12-15 斗地主 42c+7f15 抢屏），尚无完整任务所有权/仲裁；`app_launch(screen=main)` 的误导结果已在 `bdae032` 修复（改为 `app_on_agent_screen` 拒绝），`adb_shell am start --display` 仍可用（提示词已禁止，但非硬拦截）。
