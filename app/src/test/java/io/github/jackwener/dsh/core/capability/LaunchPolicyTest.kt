@@ -5,9 +5,10 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
- * "app_launch(screen=main)" must not pretend to move an app that already lives on a virtual
- * screen: Android would just resume that task on the agent display. These are the pure decisions
- * behind the clear `app_on_agent_screen` refusal (2026-12-15 斗地主 first-fullscreen incident).
+ * "app_launch(screen=main)" must not pretend to move an app that already lives on a virtual screen,
+ * and another conversation must not launch/take an app owned by a different conversation's agent
+ * display (the 2026-12-15 斗地主 42c+7f15 incident). These are the pure decisions behind those
+ * refusals.
  */
 class LaunchPolicyTest {
     private fun row(
@@ -18,19 +19,21 @@ class LaunchPolicyTest {
         top: String = "$pkg.Main",
     ) = TaskRow(taskId, displayId, pkg, top, standard, true)
 
-    @Test fun `finds an ordinary app on an agent display`() {
+    @Test fun `finds the owning conversation for an ordinary app on an agent display`() {
         val rows = listOf(row(10, "com.qqgame.hlddz", 19), row(2, "com.miui.home", 0))
-        assertEquals(10, agentTaskOn("com.qqgame.hlddz", rows, setOf(18, 19))?.taskId)
+        val owner = agentTaskOwnerOf("com.qqgame.hlddz", rows, mapOf(18 to "42c", 19 to "7f15"))
+        assertEquals("7f15", owner?.sessionId)
+        assertEquals(10, owner?.task?.taskId)
     }
 
-    @Test fun `an app on the user's screen is not an agent task`() {
+    @Test fun `an app on the user's screen has no agent owner`() {
         val rows = listOf(row(10, "com.qqgame.hlddz", 0), row(11, "com.other", 18))
-        assertNull(agentTaskOn("com.qqgame.hlddz", rows, setOf(18, 19)))
+        assertNull(agentTaskOwnerOf("com.qqgame.hlddz", rows, mapOf(18 to "42c", 19 to "7f15")))
     }
 
     @Test fun `other displays are not DSH agent displays`() {
         val rows = listOf(row(10, "com.qqgame.hlddz", 2))
-        assertNull(agentTaskOn("com.qqgame.hlddz", rows, setOf(18, 19)))
+        assertNull(agentTaskOwnerOf("com.qqgame.hlddz", rows, mapOf(18 to "42c", 19 to "7f15")))
     }
 
     @Test fun `non-standard tasks and choosers are ignored`() {
@@ -39,12 +42,18 @@ class LaunchPolicyTest {
             row(11, "android", 19, top = "android.app.ResolverActivity"),
             row(12, "com.qqgame.hlddz", 19),
         )
-        assertEquals(12, agentTaskOn("com.qqgame.hlddz", rows, setOf(19))?.taskId)
-        assertNull(agentTaskOn("com.qqgame.hlddz", listOf(row(10, "com.qqgame.hlddz", 19, standard = false)), setOf(19)))
+        val owner = agentTaskOwnerOf("com.qqgame.hlddz", rows, mapOf(19 to "7f15"))
+        assertEquals(12, owner?.task?.taskId)
+        assertNull(agentTaskOwnerOf("com.qqgame.hlddz", listOf(row(10, "com.qqgame.hlddz", 19, standard = false)), mapOf(19 to "7f15")))
     }
 
     @Test fun `different package on the agent screen does not conflict`() {
         val rows = listOf(row(10, "com.android.settings", 19))
-        assertNull(agentTaskOn("com.qqgame.hlddz", rows, setOf(19)))
+        assertNull(agentTaskOwnerOf("com.qqgame.hlddz", rows, mapOf(19 to "7f15")))
+    }
+
+    @Test fun `no agent displays means no conflict`() {
+        val rows = listOf(row(10, "com.android.settings", 19))
+        assertNull(agentTaskOwnerOf("com.android.settings", rows, emptyMap()))
     }
 }

@@ -106,12 +106,26 @@ class ActivityLauncher @Inject constructor(
      * (not for apps whose sound matters later, like the clock).
      */
     suspend fun open(call: CallContext, screen: String?, verb: String, intent: Intent, expect: String?, create: Boolean, mute: Boolean = true): ToolResult {
+        val name = expect?.let { agent.label(it) }
+        val currentKey = call.sessionId.substringBefore('/')
+        // An ordinary app already living on an agent display has an owning conversation. Do not
+        // let another conversation launch/take it: that is how 42c and 7f15 fought over 欢乐斗地主.
+        // Check before target(create=true): a refused launch must not leave a fresh empty display.
+        val owner = if (expect != null) {
+            val displays = agent.displays.value
+            if (displays.isEmpty()) null else agentTaskOwnerOf(expect, agent.tasks(), displays.entries.associate { it.value to it.key })
+        } else null
+        if (screen != "main" && owner != null && owner.sessionId != currentKey) return ToolResult.error("app_on_other_agent_screen",
+            "$name ($expect) is already open on another conversation's virtual screen. DSH refused to open it here, so two conversations do not fight over the same app. " +
+                "Stop or switch to that conversation, or ask the user which one should keep it. Do not move tasks yourself with adb_shell/am start --display, am display, or am task.")
         val t = agent.target(call.sessionId, screen, create)
         t.off?.let { return ToolResult.error("agent_display_off", it) }
-        val name = expect?.let { agent.label(it) }
         val result = if (t.agent) {
             if (agent.userTookOver(call.sessionId)) return ToolResult.error("user_took_over",
                 "The user took the app over from the agent screen and is using it on their own screen. Do not operate it; wait for their message or ask them.")
+            if (owner != null && owner.sessionId != currentKey) return ToolResult.error("app_on_other_agent_screen",
+                "$name ($expect) is already open on another conversation's virtual screen. DSH refused to open it here, so two conversations do not fight over the same app. " +
+                    "Stop or switch to that conversation, or ask the user which one should keep it. Do not move tasks yourself with adb_shell/am start --display, am display, or am task.")
             if (expect != null && agent.inUseOnMain(expect)) return ToolResult.error("app_in_use",
                 "The user is using $name ($expect) on their screen right now, so it was not opened on the agent screen (that would take it away from them). " +
                     "Wait and try again later, ask the user, or pass screen: \"main\" to work on their screen.")
@@ -123,17 +137,13 @@ class ActivityLauncher @Inject constructor(
             // "Launched on the user's screen — not in front yet", and the model then bypassed DSH via
             // adb_shell `am start --display 0` (the 2026-12-15 斗地主 first-fullscreen incident).
             // Refuse with the real location and the supported hand-back path instead of lying.
-            if (expect != null) {
-                val displays = agent.displays.value
-                val onAgent = agentTaskOn(expect, agent.tasks(), displays.values.toSet())
-                if (onAgent != null) {
-                    val own = onAgent.displayId == displays[call.sessionId.substringBefore('/')]
-                    return ToolResult.error("app_on_agent_screen",
-                        "$name ($expect) is already open on ${if (own) "this conversation's" else "another conversation's"} virtual screen; " +
-                            "launching it on the user's screen was refused because Android would only bring that virtual-screen task forward. " +
-                            "Use present_to_user if the user wants it on their screen (ask first), or keep working with screen: \"agent\". " +
-                            "Do not move tasks yourself with adb_shell/am start --display, am display, or am task — that bypasses DSH's task ownership.")
-                }
+            if (owner != null) {
+                val own = owner.sessionId == currentKey
+                return ToolResult.error("app_on_agent_screen",
+                    "$name ($expect) is already open on ${if (own) "this conversation's" else "another conversation's"} virtual screen; " +
+                        "launching it on the user's screen was refused because Android would only bring that virtual-screen task forward. " +
+                        "Use present_to_user if the user wants it on their screen (ask first), or keep working with screen: \"agent\". " +
+                        "Do not move tasks yourself with adb_shell/am start --display, am display, or am task — that bypasses DSH's task ownership.")
             }
             launchResult("$verb${name?.let { " $it" } ?: ""} on the user's screen: ", intent, expect = expect)
         }
@@ -152,11 +162,3 @@ class ActivityLauncher @Inject constructor(
     /** Whether any app handles [intent] (the chooser/resolver counts: several apps do). */
     fun handles(intent: Intent): Boolean = runCatching { pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY) != null }.getOrDefault(false)
 }
-
-/**
- * An ordinary task for [pkg] that currently lives on one of DSH's agent displays. Used to refuse a
- * misleading "launch on the user's screen" before Android simply resumes the virtual-screen task.
- * Pure so the decision can be unit-tested without a phone.
- */
-internal fun agentTaskOn(pkg: String, rows: List<TaskRow>, agentDisplays: Set<Int>): TaskRow? =
-    rows.firstOrNull { it.displayId in agentDisplays && it.packageName == pkg && it.standard && !TaskRow.isChooser(it) }

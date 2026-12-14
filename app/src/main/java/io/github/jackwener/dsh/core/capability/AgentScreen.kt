@@ -424,6 +424,12 @@ class AgentScreen @Inject constructor(
 
     suspend fun inUseOnMain(pkg: String): Boolean = TaskRow.inUseOnMain(tasks(), pkg)
 
+    /** The agent display that currently owns an ordinary task for [pkg], if any (for cross-session arbitration). */
+    suspend fun agentTaskOwner(pkg: String): AgentTaskOwner? {
+        val owners = displays.value.entries.associate { (session, display) -> display to session }
+        return agentTaskOwnerOf(pkg, tasks(), owners)
+    }
+
     private suspend fun move(taskId: Int, displayId: Int) = runCatching { withContext(Dispatchers.IO) { shizuku.service().moveTask(taskId, displayId) } }.getOrDefault(false)
 
     /** Moves the agent screen's top task (login and payment pages often open their own task) to the user's screen, with sound. */
@@ -493,6 +499,11 @@ class AgentScreen @Inject constructor(
         val s = slots[key(sessionId)] ?: return TakeUserAppResult.Failed("agent_display_unavailable", "The agent screen went away before the app could be moved.")
         val top = TaskRow.topUserTask(tasks(), excludedFromTake()) ?: return TakeUserAppResult.Failed("no_user_app",
             "The user's screen shows no ordinary app right now (home screen, DSH itself, or a system page). Ask which app they mean, then open it with app_launch.")
+        agentTaskOwner(top.packageName)?.takeIf { it.sessionId != key(sessionId) }?.let { other ->
+            return TakeUserAppResult.Failed("app_on_other_agent_screen",
+                "${label(top.packageName)} (${top.packageName}) is already open on another conversation's virtual screen. " +
+                    "Stop or switch to that conversation, or ask the user which one should keep it; it was not taken over by this one.")
+        }
         if (move(top.taskId, s.displayId)) {
             s.fromUser += top.taskId
             s.lastUsed = SystemClock.elapsedRealtime()
@@ -756,5 +767,22 @@ class AgentScreen @Inject constructor(
         /** Model-facing note when the call falls back to the user's screen. */
         fun failureNote(reason: String?): String = "Working on the user's screen: the agent screen could not be created on this device" +
             (reason?.let { " (后台屏创建失败：$it). Mention this reason to the user once if they wonder why their own screen is used" } ?: "") + "."
+    }
+}
+
+/** An ordinary task for [pkg] on an agent display, plus the conversation that owns that display. */
+data class AgentTaskOwner(val sessionId: String, val task: TaskRow)
+
+/**
+ * Which conversation owns an ordinary task for [pkg] on an agent display. Used to stop two
+ * conversations from launching/taking the same app and fighting over it (2026-12-15 斗地主 42c+7f15).
+ * Pure so ownership decisions can be unit-tested without a phone.
+ */
+internal fun agentTaskOwnerOf(pkg: String, rows: List<TaskRow>, displayOwners: Map<Int, String>): AgentTaskOwner? {
+    if (displayOwners.isEmpty()) return null
+    return rows.firstNotNullOfOrNull { row ->
+        if (row.packageName == pkg && row.standard && !TaskRow.isChooser(row)) {
+            displayOwners[row.displayId]?.let { AgentTaskOwner(it, row) }
+        } else null
     }
 }
