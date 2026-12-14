@@ -15,7 +15,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - 未创建版本 tag、未改 `versionCode/versionName`、未发 release；版本仍为 `0.3.11` debug。
 - 经用户明确允许，已于 2026-12-14 卸载正式版 `io.github.jackwener.dsh` 并安装本轮 debug 包（会丢 App 数据）。当前真机仍是 debug 包。
 - 产物：旧基线 `DSH-Android-Mika控制-调试-2026-12-14.apk`（`1479e869…`）、WIP `…-2026-12-15-WIP.apk`（`3fa5001d…`）、
-  PiP 包 `…-2026-12-15-PiP.apk`（`2506defe…`）、`…-LaunchGuard.apk`（`9b6c224f…`）、`…-Ownership.apk`（`10579198…`，旧 engine）、当前 `…-2026-12-15-EngineHardline.apk`（`f0b8db3e…`，06:41 构建，**engine 已重建为 `0.2.2-rc.5-a524f44dd0b`**）。**最新包已装 Android 16 仿真机；真机仍是 `3fa5001d` 的旧 WIP，本轮未动真机。**
+  PiP 包 `…-2026-12-15-PiP.apk`（`2506defe…`）、`…-LaunchGuard.apk`（`9b6c224f…`）、`…-Ownership.apk`（`10579198…`，旧 engine）、当前 `…-2026-12-15-AskGuard.apk`（`c5db772b…`，06:46 构建，engine `0.2.2-rc.5-a524f44dd0b`；`EngineHardline` `f0b8db3e…` 保留）。**最新包已装 Android 16 仿真机；真机仍是 `3fa5001d` 的旧 WIP，本轮未动真机。**
 
 ## 已实现
 
@@ -29,7 +29,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - `fromUser` 标记用户来源任务：agent screen 空闲释放/关闭时优先搬回主屏；搬不回则不销毁内容。
 - 保留 `hand_to_user` 的用户点击两阶段卡片（我来处理 / 处理好了等），行为对齐 Mika 的接管流。
 - **`app_launch(screen=main)` 遇到已在虚拟屏的 App（2026-12-15 `bdae032`）**：不再假装“已在用户屏打开”；`ActivityLauncher` 查 `agent.displays`+`tasks()`，命中即拒绝并返回 `app_on_agent_screen`，说明是当前会话还是其他会话的虚拟屏，指向 `present_to_user`（先问用户）或继续 `screen:"agent"`，并明确不要用 `adb_shell/am start --display`、`am display`、`am task` 搬任务。主屏启动的 `confirm()` 改为检查 `packageOn(0)`（而非全局 foregroundPackage）；agent 屏仍用 `confirmOn(displayId)`。`agentTaskOn` 纯函数有 `LaunchPolicyTest` 5 条。**未做**：完整任务所有权注册/租约/接管确认（`present_to_user` 仍显式搬回置前）。
-- **跨会话虚拟屏 App 所有权（2026-12-15 `0073a77`）**：`AgentScreen.agentTaskOwner` 按 `displays`+`tasks()` 找包 owner；`app_launch`/`app_open_link`/`app_send_intent` 在 `screen:agent` 遇到 **其他会话** 虚拟屏上的同一 App 时返回 `app_on_other_agent_screen` 拒绝，且在 `target(create=true)` 之前检查，不新建空屏；`screen:main` 沿用 `app_on_agent_screen`；`take_user_app` 遇到其他会话已拥有同包 App 时返回 `app_on_other_agent_screen` 不抢占。`LaunchPolicyTest` 6 条。**仍未做**：Ask/新会话与旧会话并发时从主屏拿走旧会话正在看的 App（事故 05:46:58 起点）；完整租约/交接确认。
+- **跨会话虚拟屏 App 所有权（2026-12-15 `0073a77`）**：`AgentScreen.agentTaskOwner` 按 `displays`+`tasks()` 找包 owner；`app_launch`/`app_open_link`/`app_send_intent` 在 `screen:agent` 遇到 **其他会话** 虚拟屏上的同一 App 时返回 `app_on_other_agent_screen` 拒绝，且在 `target(create=true)` 之前检查，不新建空屏；`screen:main` 沿用 `app_on_agent_screen`；`take_user_app` 遇到其他会话已拥有同包 App 时返回 `app_on_other_agent_screen` 不抢占。`LaunchPolicyTest` 6 条。**Ask 并发保护（2026-12-15 `b148c7a`）**：`FloatingBallController.openAskScreen` 在创建新会话/搬 App 之前查 `AgentStatus.activeAskConflict`（Approval > Question > Running，子代理计入 root）；若有活跃会话，则 Toast 提示并**把该会话拉到前台**，不新建会话、不移动当前 App。这直接堵住事故 05:46:58 的起点（42c 仍在跑时 Ask 又建 7f15 并搬走游戏）。`AskConflictTest` 5 条。**仍未做**：语音/打字/新对话入口在别的会话运行时仍可新建会话（它们不搬当前 App，冲突面较小）；完整租约/交接确认。
 - **Shell 搬屏硬拦截（2026-12-15 `b6ae1db`）**：`plugin-guard/hardline.js` 新增 `display-move` 规则；`bash`/`adb_shell`/`termux_run` 中出现 `am start --display`、`am display move-*`、`am task move/focus/resize`、`am stack move` 等显式搬屏/任务命令会被 `HARDLINE_BLOCKED` 拒绝（仅拦截显式搬屏，不拦普通 `am start`/`force-stop`）；提示词 hardline 列表与 `hardline.test.mjs` 已覆盖。**注意**：`b6ae1db` 的 JS 变动只有在重建 `engine.zip` 并重打包 APK 后才生效——此前 LaunchGuard/Ownership APK 用的还是旧 engine（`0.2.1-rc.5`，不含提示词/hardline 新文案）；当前 `EngineHardline` 已验证 engine 内含 `display-move` 与两处 prompt 文案。
 
 ### 申请控制与输入
@@ -89,7 +89,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - **相机/麦克风**：采用目标 App 自带的相机/权限界面；DSH 不注入伪造相机画面、不新增 CAMERA 权限。**未实现小窗“权限帮助”按钮**（Shizuku `pm grant` 仅对顶层包、显式点击）；目标 App 缺 `CAMERA`/`RECORD_AUDIO` 时走它自己的权限弹窗。**仿真机已验证主路径**：Camera2 在 dsh-agent 虚拟屏打开，Manual 触摸推进自身引导/定位权限，允许定位后**相机预览正常**、点快门后缩略图出现，并在 `/sdcard/DCIM/Camera` 生成 JPEG（`IMG_20261215_063554/063603.jpg`）；DSH 不注入假相机、不新增 CAMERA 权限。录像/麦克风录音、真机相机与权限帮助按钮仍未验（`验收截图-2026-12-15-Camera仿真机/`）。
 - **状态栏**：2026-12-15 起改为镜像主屏真实状态栏（时间、通知、5G/Wi-Fi、电池、充电；自适应深浅图标）。仍不是 SystemUI、无 insets；彩色通知图标单色化、时间最多滞后 5s；DSH 后台时保留旧镜像/回退。
 - **空闲交还残留**：DSH 退后台后 10 分钟，`fromUser` 任务仍会被 `release` 搬回主屏并置前；需后续不置前/确认策略。
-- **跨会话/同包互斥（部分修复，剩余 P0）**：`bdae032` 修 `screen:main` 误导；`0073a77` 加 App 在别的会话虚拟屏时的 `app_launch`/`take_user_app` 拒绝（`app_on_other_agent_screen`）且不新建空屏。**仍缺**：Ask/新会话与旧会话并发时从主屏拿走旧会话正在看的 App（事故起点）、完整任务租约/交接确认；`adb_shell am start --display`/`am display move-*`/`am task` 等显式搬屏命令已在 plugin-guard hardline 硬拦截（`b6ae1db`，需新 engine 才生效；已随 `EngineHardline` 打包），但非 `am` 路径（如 `cmd activity` 等）未穷尽；`present_to_user` 仍显式搬回主屏并置前。
+- **跨会话/同包互斥（部分修复，剩余 P0）**：`bdae032` 修 `screen:main` 误导；`0073a77` 加 App 在别的会话虚拟屏时的 `app_launch`/`take_user_app` 拒绝（`app_on_other_agent_screen`）且不新建空屏。**仍缺**：语音/打字/新对话入口在别的会话运行时仍可新建会话（不搬当前 App，冲突面较小）；完整任务租约/交接确认；`adb_shell am start --display`/`am display move-*`/`am task` 等显式搬屏命令已在 plugin-guard hardline 硬拦截（`b6ae1db`，需新 engine 才生效；已随 `EngineHardline`/`AskGuard` 打包），但非 `am` 路径（如 `cmd activity` 等）未穷尽；`present_to_user` 仍显式搬回主屏并置前。Ask 在别的会话 Running/Approval/Question 时已被 `b148c7a` 拒绝并拉回活跃会话（不新建/不搬 App）。
 - **截屏/长时操作策略**：无图片预算/去重/裁剪/倒计时提醒/游戏 guide；模型可能高频截屏并因长思考触发游戏托管（分析报告 §4/§6.4）。
 - **DSH 引擎约束**：每会话一块屏、10 分钟回收/holds 保留；不搬 Mika 任务队列/无超时等待。
 
@@ -126,11 +126,11 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 
 ### 自动化
 
-- 单元测试：`:app:testDebugUnitTest`（排除 host-broken `RemoteRuntimeTest`）**640 passed / 1 skipped / 0 failed**；
-  新增 `AgentPipSizingTest` 25 项、`AgentPipPrefsTest` 8 项、`AgentDisplayRecoveryTest` 的 `idleReleaseWaitsUntilDshIsInTheBackground`、`LaunchPolicyTest` 6 项（`screen=main` 冲突 + 跨会话 owner）。
+- 单元测试：`:app:testDebugUnitTest`（排除 host-broken `RemoteRuntimeTest`）**645 passed / 1 skipped / 0 failed**；
+  新增 `AgentPipSizingTest` 25 项、`AgentPipPrefsTest` 8 项、`AgentDisplayRecoveryTest` 的 `idleReleaseWaitsUntilDshIsInTheBackground`、`LaunchPolicyTest` 6 项（`screen=main` 冲突 + 跨会话 owner）、`AskConflictTest` 5 项（Approval/Question/Running/子代理/空闲）。
 - JS：`node --test js/test/prompt.test.mjs js/test/experience.test.mjs` **14/14**；`hardline.test.mjs + prompt + guard-ask` 共 **112/112**（含 `display-move` 正反例、受限 `am` 允许例）。
 - **Engine 重建（2026-12-15 06:41）**：`js/build-engine.sh` 在 macOS bash 3.2 下因 `mapfile` 失败（且 Homebrew `tar` 链接的 liblzma 缺失，改用 `/usr/bin/tar` 的 PATH）；已把 `mapfile` 改为 `while read` 兼容（`2a1c1d3`），成功重建 engine `0.2.2-rc.5-a524f44dd0b`（sha256 `cbfb33c6…`），替换原先 `0.2.1-rc.5-a3222e7ad23` 的旧 bundle。**旧 LaunchGuard/Ownership APK 不含新提示词/hardline；只有当前 `EngineHardline` 包包含。**
-- 构建：`:app:assembleDebug -Pdsh.fetchShizuku=false` 成功；当前 APK `DSH-Android-Mika控制-调试-2026-12-15-EngineHardline.apk`（149,775,301 bytes，sha256 `f0b8db3e6d4a0fc84230dd594cc0c14589fd540687bd85ffc8c765cfa4902132`）；Ownership `10579198…`/LaunchGuard `9b6c224f…`/PiP `2506defe…` 保留。
+- 构建：`:app:assembleDebug -Pdsh.fetchShizuku=false` 成功；当前 APK `DSH-Android-Mika控制-调试-2026-12-15-AskGuard.apk`（149,775,301 bytes，sha256 `c5db772ba8871572cebee2d5acaf6aea0cf9d85ed1305d98975adcf501bc0c27`，engine 同 `0.2.2-rc.5-a524f44dd0b`）；`EngineHardline` `f0b8db3e…`/Ownership `10579198…`/LaunchGuard `9b6c224f…`/PiP `2506defe…` 保留。
 
 ### 真机（`b101ea52`，2026-12-14 基线，仍有效）
 
@@ -146,6 +146,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - **相机主路径（仿真机已验证）**：Camera2 在虚拟屏打开，Manual 推进引导/定位权限，允许后预览正常、快门生成 JPEG 到 `/sdcard/DCIM/Camera`；证据 `验收截图-2026-12-15-Camera仿真机/`。录像/麦克风/真机未验。
 - **跨会话所有权验收（`0073a77`）**：仿真机会话 A 打开 Settings（agent display 7），新会话 B 再 `open settings on virtual screen` → 返回 `Error: [app_on_other_agent_screen] ...`，`dsh-agent` 仍只有 1 个、B 未新建空屏；证据 `验收截图-2026-12-15-Ownership仿真机/`。**该截图来自旧 engine 的 Ownership 包**；当前 `EngineHardline` 包已启动验证（新 engine 正常开机/首页），并完成 **hardline app 内端到端**（见下）。
 - **Hardline app 内端到端（2026-12-15 06:44）**：新会话 `move task to main display` → mock 加载 `system` 工具后调 `adb_shell {"command":"am start --display 0 -n com.android.settings/.Settings"}` → DSH 返回 `Error: HARDLINE_BLOCKED (rule: display-move): ...`，命令未执行、无新增 display、主屏/任务未变；证据 `验收截图-2026-12-15-Hardline仿真机/`。仅此一路径在 app 内验证；`am display move-*`/`am task` 由同一规则 + JS 单测覆盖，非 `am` 搬屏路径未穷尽。
+- **Ask 并发保护（`b148c7a`）**：`AskConflictTest` 5/5；`AskGuard` APK 已装仿真机并正常启动/无障碍 Bound；**未做**真正的“运行中会话 + 点悬浮球 Ask”端到端（mock 回合太快/悬浮球操作未练）；语音/打字/新对话入口未加同一拦截。
 - 仿真机不能复现 HyperOS 后台启动/overlay alpha/语音/相机/真实模型；真实模型需 Key；虚拟屏 `screencap -d` 不可用。详见 `分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`。
 
 ## 变更文件速查
@@ -159,4 +160,4 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - 文档/提示：`AGENT-SCREEN-V2.md`、`ARCHITECTURE.md`、`plugin-guard/index.js`、`experience.js`
 - 测试：`UserAppHandoffTest.kt`、`ScreenControlGateTest.kt`、`CapabilityListTest.kt`、`PermissionCatalogTest.kt`、`AgentPipSizingTest.kt`（新）、`AgentPipPrefsTest.kt`（新）、`AgentDisplayRecoveryTest.kt`（补）、JS prompt/experience tests
 - 2026-12-15 报告/证据：`分析-斗地主任务-2026-12-15/分析报告.md`、`分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`、`验收截图-2026-12-15-PiP仿真机/`、`验收截图-2026-12-15-LaunchGuard仿真机/`、`验收截图-2026-12-15-Camera仿真机/`、`验收截图-2026-12-15-Ownership仿真机/`
-- 2026-12-15 新增：`ActivityLauncher.kt`（`agentTaskOwnerOf`/`confirm` on display 0/`app_on_agent_screen`/`app_on_other_agent_screen`）、`AgentScreen.kt`（`agentTaskOwner`/`take_user_app` 跨会话拒绝）、`LaunchPolicyTest.kt`、`Tool.kt`/`AppTools.kt`（app_launch 说明）、`plugin-guard/index.js`（display moves/timed apps 护栏）、`plugin-guard/hardline.js`（display-move 硬拦截）、`js/test/prompt.test.mjs`、`js/test/hardline.test.mjs`、`js/build-engine.sh`（macOS bash 3.2 兼容）
+- 2026-12-15 新增：`ActivityLauncher.kt`（`agentTaskOwnerOf`/`confirm` on display 0/`app_on_agent_screen`/`app_on_other_agent_screen`）、`AgentScreen.kt`（`agentTaskOwner`/`take_user_app` 跨会话拒绝）、`LaunchPolicyTest.kt`、`Tool.kt`/`AppTools.kt`（app_launch 说明）、`plugin-guard/index.js`（display moves/timed apps 护栏）、`plugin-guard/hardline.js`（display-move 硬拦截）、`js/test/prompt.test.mjs`、`js/test/hardline.test.mjs`、`js/build-engine.sh`（macOS bash 3.2 兼容）、`FloatingBallController.kt`/`AgentStatus.kt`（Ask 活跃会话拦截）、`strings_capsule_arc.xml`（三语 busy 文案）、`AskConflictTest.kt`
