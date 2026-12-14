@@ -51,7 +51,7 @@
 - Seen 1× (2026-12-15, 真机日志 + 代码).
 
 **同一 App/任务被多个会话操作、或 `app_launch(screen=main)` 遇到已在虚拟屏的任务时，工具结果必须与真实显示一致并有任务所有权/仲裁；不要让模型靠 `adb_shell am start --display` 绕行，也不要把“虚拟屏仍在”报成“已在用户屏打开”。**
-- 斗地主 42c+7f15 重叠约 50s，task 15430 被迁 0→19→18→19→0；`app_launch(screen=main)` 实际仍在 display 18 却返回“Launched on user's screen… not in front”，模型遂 `am start --display 0` 造成首次全屏。`bdae032` 已修工具语义：`agentTaskOn` 命中虚拟屏即返回 `app_on_agent_screen`（当前/其他会话）、主屏 confirm 改看 display 0、提示词禁止 adb_shell 搬任务并加入限时 App 护栏；仿真机验证 `screen:main` 被拒后 App 留在虚拟屏/PiP。`0073a77` 再加跨会话所有权：`AgentScreen.agentTaskOwner` 识别别的会话虚拟屏上的同包 App，`app_launch`/`take_user_app` 返回 `app_on_other_agent_screen`，且在创建新屏前拒绝（仿真机会话 A Settings → 会话 B 被拒、display 数不变）。**仍缺**：Ask/新会话与旧会话并发时从主屏拿走同一 App（05:46:58 起点）、`adb_shell` 搬任务硬拦截、完整租约/接管确认。
+- 斗地主 42c+7f15 重叠约 50s，task 15430 被迁 0→19→18→19→0；`app_launch(screen=main)` 实际仍在 display 18 却返回“Launched on user's screen… not in front”，模型遂 `am start --display 0` 造成首次全屏。`bdae032` 已修工具语义：`agentTaskOn` 命中虚拟屏即返回 `app_on_agent_screen`（当前/其他会话）、主屏 confirm 改看 display 0、提示词禁止 adb_shell 搬任务并加入限时 App 护栏；仿真机验证 `screen:main` 被拒后 App 留在虚拟屏/PiP。`0073a77` 再加跨会话所有权：`AgentScreen.agentTaskOwner` 识别别的会话虚拟屏上的同包 App，`app_launch`/`take_user_app` 返回 `app_on_other_agent_screen`，且在创建新屏前拒绝（仿真机会话 A Settings → 会话 B 被拒、display 数不变）。**仍缺**：Ask/新会话与旧会话并发时从主屏拿走同一 App（05:46:58 起点）、完整租约/接管确认。`b6ae1db` 在 `plugin-guard/hardline.js` 加 `display-move` 硬拦截（`am start --display`/`am display move-*`/`am task move|focus|resize`；普通 `am start` 仍放行；`hardline.test.mjs` 正反例）；该拦截需重建 `engine.zip` 才进 APK。
 - Seen 1× (2026-12-15, `分析-斗地主任务-2026-12-15/分析报告.md` + `验收截图-2026-12-15-LaunchGuard仿真机/`).
 
 **限时游戏/视觉任务的截图必须有预算/去重/裁剪与倒计时提示；长思考或反复 `screen_capture` 会让出牌超时进入托管，不能用“最后赢了”掩盖模型没出牌。**
@@ -59,6 +59,8 @@
 - Seen 1× (2026-12-15, `分析-斗地主任务-2026-12-15/分析报告.md`).
 
 **用 Android 仿真机测 DSH 时优先选带 SystemUI/Settings 的 AOSP 手机镜像（非 ATD），Shizuku 用 adb 模式 + 应用内 Allow；mock LLM 可覆盖工具链/虚拟屏/PiP，但 HyperOS 限制、语音/相机/真实模型必须回真机；`force-stop` 后无障碍要重新授权并可能留旧提示卡。**
+- **JS 插件/提示词不在 Kotlin 编译里：改 `js/packages/*` 后必须重建 `engine.zip` 再 `assembleDebug`，否则 Gradle 可能显示 up-to-date、APK 里仍是旧 engine（曾出现 0.2.1-rc.5 旧 bundle 缺 prompt/hardline 新文案）；核对方法：`unzip -p toolchains/out/engine/engine.zip '*/plugin-guard/hardline.js' | grep display-move` 与 `engine-version.txt`。macOS 上 `build-engine.sh` 需 bash 4（`mapfile`）且 Homebrew `tar` 可能缺 liblzma；用 `/usr/bin/tar` 的 PATH 并已将脚本改为 `while read`（`2a1c1d3`）。
+- Seen 1× (2026-12-15, `2a1c1d3` / `EngineHardline` 构建).
 - `分析-仿真手机测试-2026-12-15/`：AVD `dsh_emu_api36`（API 36 arm64）上 Shizuku Ready、无障碍 Bound、`dsh-agent` display 2/3、Settings 虚拟屏、mock-llm 工具调用；PiP 拖动/缩放/记忆验收见 `验收截图-2026-12-15-PiP仿真机/`。
 - Seen 1× (2026-12-15, 仿真机 `emulator-5554`).
 
