@@ -85,7 +85,7 @@ App 还能驱动电脑或服务器上安装的 dsh（≥ 0.2.2）：用 SSH（Ap
 | 组 | 工具 |
 |---|---|
 | files | `file_search` `file_read` `file_list` `file_stat`（读）；`file_write` `file_move` `file_mkdir` `archive_extract` `archive_create`（写）；`file_delete`（危险）。`file_read` 能抽取 PDF、docx、xlsx、pptx 的文本。Android 11+ 的 `Android/data`、`Android/obb` 经 Shizuku 的 shell 服务（`ShellFiles`，java.io，不拼命令）访问，没有 Shizuku 时返回 `shizuku_required`；压缩工具不支持这两个目录 |
-| apps | `app_list` `app_info`；`app_launch` `app_open_link` `app_send_intent` `share_to_app`（需解锁） |
+| apps | `app_list` `app_info`；`app_launch` `app_open_link` `app_send_intent` `share_to_app`（需解锁）。`app_launch` 默认在后台屏打开；已在虚拟屏的 App 调 `screen:main` 会被 `app_on_agent_screen` 拒绝（不会假装搬主屏），主屏确认看 `packageOn(0)`；提示词禁止 `adb_shell/am start --display` 搬任务 |
 | screen | `screen_read` `screen_capture` `screen_wait` `screen_tap` `screen_swipe` `screen_scroll` `screen_type` `screen_key` `screen_set_wheel`（全部需解锁）；`hand_to_user`（交给用户处理：登录、验证码、付款等）；`take_user_app` / `present_to_user`（把用户当前 App 搬入/搬出后台屏，Mika 对照）。参数 `screen: agent / main`，有后台屏时默认后台屏（见 `docs/AGENT-SCREEN-V2.md`） |
 | system | `device_status` `setting_get`；`sound_mode` `volume_set` `dnd_set` `brightness_set` `flashlight` `wifi_toggle` `bluetooth_toggle` `mobile_data_toggle` `alarm_set` `alarm_show`；`location_get`（敏感）；`setting_put`（危险，需要 shell 身份）；`adb_shell`（写，需要 shell 身份：Shizuku 或自连 ADB；以 shell 用户运行命令，等同 `adb shell`；engine 的 hardline 同样检查它的命令，不能作为自动化的直接步骤）；`termux_run`（写：在用户自己装的 Termux 里运行命令，见下文；hardline 同样检查，不能作为自动化的直接步骤） |
 | notifications | `notification_list`（敏感）；`notification_dismiss` `notification_open`；`notification_reply`（危险） |

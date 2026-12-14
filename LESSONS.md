@@ -51,11 +51,11 @@
 - Seen 1× (2026-12-15, 真机日志 + 代码).
 
 **同一 App/任务被多个会话操作、或 `app_launch(screen=main)` 遇到已在虚拟屏的任务时，工具结果必须与真实显示一致并有任务所有权/仲裁；不要让模型靠 `adb_shell am start --display` 绕行，也不要把“虚拟屏仍在”报成“已在用户屏打开”。**
-- 斗地主 42c+7f15 重叠约 50s，task 15430 被迁 0→19→18→19→0；`app_launch(screen=main)` 实际仍在 display 18 却返回“Launched on user's screen… not in front”，模型遂 `am start --display 0` 造成首次全屏。报告 §6.2/§6.3 给出任务所有权、拒绝/接管与准确结果方案；本轮未实现。
-- Seen 1× (2026-12-15, `分析-斗地主任务-2026-12-15/分析报告.md`).
+- 斗地主 42c+7f15 重叠约 50s，task 15430 被迁 0→19→18→19→0；`app_launch(screen=main)` 实际仍在 display 18 却返回“Launched on user's screen… not in front”，模型遂 `am start --display 0` 造成首次全屏。`bdae032` 已修工具语义：`agentTaskOn` 命中虚拟屏即返回 `app_on_agent_screen`（当前/其他会话）、主屏 confirm 改看 display 0、提示词禁止 adb_shell 搬任务并加入限时 App 护栏；仿真机验证 `screen:main` 被拒后 App 留在虚拟屏/PiP。**仍缺完整跨会话任务所有权/仲裁与 `adb_shell` 硬拦截**；报告 §6.2 待做。
+- Seen 1× (2026-12-15, `分析-斗地主任务-2026-12-15/分析报告.md` + `验收截图-2026-12-15-LaunchGuard仿真机/`).
 
 **限时游戏/视觉任务的截图必须有预算/去重/裁剪与倒计时提示；长思考或反复 `screen_capture` 会让出牌超时进入托管，不能用“最后赢了”掩盖模型没出牌。**
-- 7f15 2.87min 内 14 张 `screen_capture`（另有 30 次 OCR 内部截图）；05:48:18 后思考+找工具约 40s，超过约 21s 倒计时 → 托管；模型 0 张牌由自己打出，靠托管赢了 1 局；第二局未开。报告 §4/§6.4 给出裁剪/帧 hash 去重/图片预算/倒计时 OCR/游戏 guide 方案。
+- 7f15 2.87min 内 14 张 `screen_capture`（另有 30 次 OCR 内部截图）；05:48:18 后思考+找工具约 40s，超过约 21s 倒计时 → 托管；模型 0 张牌由自己打出，靠托管赢了 1 局；第二局未开。报告 §4/§6.4 给出裁剪/帧 hash 去重/图片预算/倒计时 OCR/游戏 guide 方案。`bdae032` 已在 screenSection 加“限时 App：每回合至多一张 capture、倒计时中不跑图像分析脚本、遇托管及时取消/告知”护栏；**工具层裁剪/预算/去重/结构化牌面仍未做**。
 - Seen 1× (2026-12-15, `分析-斗地主任务-2026-12-15/分析报告.md`).
 
 **用 Android 仿真机测 DSH 时优先选带 SystemUI/Settings 的 AOSP 手机镜像（非 ATD），Shizuku 用 adb 模式 + 应用内 Allow；mock LLM 可覆盖工具链/虚拟屏/PiP，但 HyperOS 限制、语音/相机/真实模型必须回真机；`force-stop` 后无障碍要重新授权并可能留旧提示卡。**

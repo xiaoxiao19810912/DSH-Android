@@ -68,7 +68,7 @@
 - **无障碍胶囊**：由 `DshAccessibilityService` 承载（TYPE_ACCESSIBILITY_OVERLAY），旧的悬浮球前台服务已删除；悬浮球（Mika 玻璃球 + 状态环）、状态胶囊（玻璃 pill + 状态点）、卡片与扇形菜单都在无障碍服务连接期间存在，设置关闭时隐藏。点球/胶囊：等待用户处理时直接开任务卡片，其他时候开扇形入口（状态、问这一屏、说话、打字、新对话、隐藏）；双击仍发当前屏。胶囊不新增自定义切屏按钮。2026-12-15 起扇形四个动作全部切 DSH **主界面**：问这一屏先 `takeUserApp(新会话)` 把当前 App 移入虚拟屏、打开主界面并聚焦输入（Home/DSH 无法搬时只开新对话并 Toast）；说话/打字/新对话开主界面新会话并触发 voice/focus；长按球也走主界面 voice（新建会话，语义待确认）。
 - **状态栏**：2026-12-15 起镜像真机状态栏（Mika-dev `StatusBarWindows` 思路 + 真机适配）：`rawScreenshot` 主屏顶栏 → 中位亮度 mask → 按虚拟 App 顶部亮度深浅着色（时间/通知/5G/Wi-Fi/电池/充电）；只在 DSH 前台采集，1s 首帧重试、5s 刷新；透明图标层、DSH 前台无 SystemUI insets 时 App 顶部内容可能靠近（Settings 干净，Mi 账号页有重叠）；仍不是真正 SystemUI，彩色通知图标单色化、时间最多滞后 5s。窗口优先 `TYPE_ACCESSIBILITY_OVERLAY`（避开 HyperOS `TYPE_APPLICATION_OVERLAY` 0.8 alpha 限幅），回退应用 overlay；系统截屏可见，释放屏前移除。窗口必须先 `withContext(Dispatchers.Main.immediate)` 再 `addView`，并在主线程 `removeViewImmediate`，否则工具协程上会静默失败。
 - **帧管线**：`createDisplayWithSurface` 把 App 进程 `AgentDisplay` 的 ImageReader Surface 交给 shell；最新 RGBA 帧本地保存，供小窗/截图/OCR/保护页检测；旧 Shizuku 进程或 Surface 被拒绝时回退 shell 自有 reader。
-- **未迁 / 约束**：后台屏仍是每会话一块、10 分钟回收（DSH 前台不回收）；不搬 Mika 的任务队列/无超时；不搬 Mika 的聊天/教学/小应用；Mika 的虚拟屏 resize/横竖屏与流式多指输入尚未迁入；胶囊卡片自由文本、权限内联授权与卡片预览完整动作尚未逐项迁完；跨会话/同包任务互斥、`app_launch(screen=main)` 语义、截屏预算/裁剪/去重、相机/麦克风实测与权限帮助未做（见 `分析-斗地主任务-2026-12-15/分析报告.md` §6）。
+- **未迁 / 约束**：后台屏仍是每会话一块、10 分钟回收（DSH 前台不回收）；不搬 Mika 的任务队列/无超时；不搬 Mika 的聊天/教学/小应用；Mika 的虚拟屏 resize/横竖屏与流式多指输入尚未迁入；胶囊卡片自由文本、权限内联授权与卡片预览完整动作尚未逐项迁完；跨会话/同包任务互斥、截屏预算/裁剪/去重、相机/麦克风实测与权限帮助未做（见 `分析-斗地主任务-2026-12-15/分析报告.md` §6）。`app_launch(screen=main)` 的误导语义已修：已在虚拟屏的 App 会返回 `app_on_agent_screen` 拒绝并指向 `present_to_user`/`screen:"agent"`；`adb_shell` 搬任务仍只靠提示词禁止，未硬拦截。
 
 ### 3.1 稳定编号
 - 编号从纯数字改成 `e1, e2…`，**相邻两次读屏里没变的元素沿用同一个编号**（按 类名+文字+描述+资源 id 匹配，位置漂移在 48px 内）。模型手里的编号不会因为一次刷新全部作废。
@@ -164,3 +164,4 @@ App 侧按会话统计，提醒文字附在工具结果后面，到上限时拒�
 17. **2026-12-15 空闲释放/语音串话（单测 + 分析）**：DSH 前台静置 >10min 不交还；`fromUser` 后台交还仍可能置前（残留）；此前语音请求跨会话残留导致 Ask 自动听写，已改 target session；真机语音复验待做。
 18. **2026-12-15 斗地主任务**：双会话抢屏、首次模型搬主屏、空闲交还置前、高频截屏/长思考托管等见 `分析-斗地主任务-2026-12-15/分析报告.md`；修复建议已列 P0。
 19. **仿真机**：AVD `dsh_emu_api36`（API 36 arm64）可跑 DSH+Shizuku+无障碍+虚拟屏+mock 工具链；HyperOS/语音/相机/真实模型需真机；详见 `分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`。
+20. **2026-12-15 `app_launch(screen=main)` 拒绝（`bdae032`，仿真机已验）**：Settings 已在当前会话虚拟屏时，`app_launch(screen=main)` 返回 `app_on_agent_screen`，主屏仍是 DSH、Settings 留在虚拟屏/PiP，无全屏/旋转；`LaunchPolicyTest` 5 条、JS prompt 14/14；跨会话任务所有权仍待做。
