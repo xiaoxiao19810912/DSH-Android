@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ball_arc_open_shortcuts">Открыть быстрые действия</string>
+    <string name="ball_arc_status_progress">Смотреть ход · %1$s</string>
+    <string name="ball_arc_status_progress_untitled">Смотреть ход</string>
+    <string name="ball_arc_status_result">Смотреть результат · %1$s</string>
+    <string name="ball_arc_status_result_untitled">Смотреть результат</string>
+    <string name="ball_arc_ask_screen">Спросить об этом экране</string>
+    <string name="ball_arc_talk">Сказать</string>
+    <string name="ball_arc_type">Написать</string>
+    <string name="ball_arc_new_chat">Новый чат</string>
+    <string name="ball_arc_hide">Скрыть</string>
+    <string name="ball_arc_collapse">Свернуть</string>
+    <string name="ball_arc_hide_toast">Плавающая кнопка скрыта. Включите её снова в настройках DSH.</string>
+</resources>

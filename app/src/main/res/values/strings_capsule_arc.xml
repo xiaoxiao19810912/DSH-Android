@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ball_arc_open_shortcuts">展开入口</string>
+    <string name="ball_arc_status_progress">看进度 · %1$s</string>
+    <string name="ball_arc_status_progress_untitled">看进度</string>
+    <string name="ball_arc_status_result">看结果 · %1$s</string>
+    <string name="ball_arc_status_result_untitled">看结果</string>
+    <string name="ball_arc_ask_screen">问这一屏</string>
+    <string name="ball_arc_talk">说话</string>
+    <string name="ball_arc_type">打字</string>
+    <string name="ball_arc_new_chat">新对话</string>
+    <string name="ball_arc_hide">隐藏</string>
+    <string name="ball_arc_collapse">收起</string>
+    <string name="ball_arc_hide_toast">已隐藏悬浮球，可在 DSH 设置中重新开启</string>
+</resources>

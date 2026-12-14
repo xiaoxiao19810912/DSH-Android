@@ -21,11 +21,11 @@
     <string name="agent_screen_setting">Работать с приложениями на фоновом экране</string>
     <string name="agent_screen_setting_desc">С Shizuku агент открывает приложения и работает с ними на невидимом фоновом экране, не занимая твой экран</string>
     <string name="agent_pip_title">Виртуальный экран</string>
-    <string name="agent_pip_auto">Управляет агент</string>
-    <string name="agent_pip_manual">Вы управляете</string>
+    <string name="agent_pip_auto">Агент управляет · Нажмите, чтобы взять управление</string>
+    <string name="agent_pip_manual">Вы управляете · Нажмите, чтобы вернуть</string>
     <string name="agent_pip_apply">Взять управление</string>
     <string name="agent_pip_requesting">Запрос управления…</string>
-    <string name="agent_pip_continue">Продолжить</string>
+    <string name="agent_pip_continue">Вернуть агенту</string>
     <string name="agent_pip_input_hint">Ввести на экране</string>
     <string name="agent_pip_type">Ввести</string>
     <string name="agent_pip_back">Назад</string>

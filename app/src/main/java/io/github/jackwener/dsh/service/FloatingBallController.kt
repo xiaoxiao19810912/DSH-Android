@@ -22,7 +22,6 @@ import android.view.RoundedCorner
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
-import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.lifecycle.DefaultLifecycleObserver
@@ -82,8 +81,7 @@ class FloatingBallController(
     private var enabled = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var wm: WindowManager
-    private var view: ImageView? = null
-    private var pulse: ObjectAnimator? = null
+    private var view: CapsuleBallView? = null
     private var capsule: TextView? = null
     /** The conversation the capsule speaks for (tap opens it). */
     private var capsuleSession: String? = null
@@ -93,6 +91,14 @@ class FloatingBallController(
     private var dragging = false
     private var statusOn = true
     private var controlling = false
+    /** The task whose state the ball/capsule is currently following. */
+    private var focusedSession: String? = null
+    private var focusedStatus: CapsuleStatus? = null
+    @Volatile private var focusedTitle: String? = null
+    /** Mika-style card window; created lazily and reused. */
+    private var cardWindow: FloatingBallCard? = null
+    /** Mika-style shortcut arc; created lazily and reused. */
+    private var arc: FloatingBallArc? = null
     /** Captures in progress that asked for the overlays to be hidden, and when the first hid them (0: nothing was shown). */
     private var shotHides = 0
     private var hiddenAt = 0L
@@ -100,7 +106,11 @@ class FloatingBallController(
     private var singleTapCb: Runnable? = null
     private var longPressCb: Runnable? = null
     private val appInFront = object : DefaultLifecycleObserver {
-        override fun onStart(owner: LifecycleOwner) { inFront = true; render() }
+        override fun onStart(owner: LifecycleOwner) {
+            inFront = true
+            if (arc?.isShowing == true) arc?.close()
+            render()
+        }
         override fun onStop(owner: LifecycleOwner) { inFront = false; render() }
     }
 
@@ -108,17 +118,16 @@ class FloatingBallController(
     fun start() {
         if (started || destroyed) return
         wm = service.getSystemService(WindowManager::class.java)
-        val size = (48 * service.resources.displayMetrics.density).toInt()
-        val margin = (8 * service.resources.displayMetrics.density).toInt()
+        // Mika ball: a 40dp orb inside a 56dp window (8dp shadow room on each side).
+        val size = dp(56)
+        val margin = dp(4)
         val screenH = screenSize(wm).second
         val lp = WindowManager.LayoutParams(size, size, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply {
             gravity = Gravity.TOP or Gravity.START
             x = screenSize(wm).first - size - margin; y = screenH / 3
         }
-        val v = ImageView(service).apply {
-            setImageResource(R.drawable.ic_ball)
-            alpha = 0.85f
+        val v = CapsuleBallView(service).apply {
             contentDescription = service.getString(R.string.app_name)
             visibility = View.GONE
         }
@@ -179,7 +188,11 @@ class FloatingBallController(
                 .distinctUntilChanged().collect { (waiting, running) -> show(waiting, running) }
         }
         scope.launch { settings.settings.map { it.ballStatus }.distinctUntilChanged().collect { statusOn = it; render() } }
-        scope.launch { settings.settings.map { it.floatingBall }.distinctUntilChanged().collect { enabled = it; render() } }
+        scope.launch { settings.settings.map { it.floatingBall }.distinctUntilChanged().collect {
+            enabled = it
+            if (!enabled) { cardWindow?.close(); arc?.close() }
+            render()
+        } }
         scope.launch { followStatus() }
         scope.launch { followControl() }
     }
@@ -188,9 +201,12 @@ class FloatingBallController(
     private fun render() {
         if (destroyed) return
         val shooting = shotHides > 0
-        view?.visibility = when { !enabled -> View.GONE; inFront -> View.GONE; shooting -> View.INVISIBLE; else -> View.VISIBLE }
-        capsule?.visibility = if (enabled && statusOn && !inFront && !shooting && !dragging && capsuleSession != null) View.VISIBLE else View.GONE
-        val showBorder = enabled && statusOn && controlling && !shooting && (border != null || addBorder())
+        val arcOpen = arc?.isShowing == true
+        view?.visibility = when { !enabled -> View.GONE; inFront -> View.GONE; shooting -> View.INVISIBLE; arcOpen -> View.GONE; else -> View.VISIBLE }
+        capsule?.visibility = if (enabled && statusOn && !inFront && !shooting && !dragging && !arcOpen && capsuleSession != null) View.VISIBLE else View.GONE
+        cardWindow?.setVisible(enabled && !inFront && !shooting && !arcOpen)
+        arc?.setVisible(enabled && !inFront && !shooting)
+        val showBorder = enabled && statusOn && controlling && !shooting && !arcOpen && (border != null || addBorder())
         border?.visibility = if (showBorder) View.VISIBLE else View.GONE
         if (showBorder && borderPulse == null) borderPulse = ObjectAnimator.ofFloat(border, View.ALPHA, 1f, 0.45f).apply {
             duration = 1200; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; start()
@@ -202,15 +218,20 @@ class FloatingBallController(
     private fun addCapsule() {
         val c = TextView(service).apply {
             setTextColor(0xFFFFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             setSingleLine(); ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), 0, dp(12), 0)
-            background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(CAPSULE_FILL) }
+            setPadding(dp(12), 0, dp(14), 0)
+            compoundDrawablePadding = dp(8)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(CAPSULE_FILL)
+                setStroke(dp(1), 0x33FFFFFF)
+            }
             visibility = View.GONE
-            setOnClickListener { capsuleSession?.let { id -> go(TapTargets.capsule(id, QuickActivity.panelSession(service))) } }
+            setOnClickListener { open() }
         }
-        val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, dp(32), WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, dp(40), WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START }
         if (runCatching { wm.addView(c, lp) }.isFailure) return
         capsule = c
@@ -224,9 +245,12 @@ class FloatingBallController(
         val lp = c.layoutParams as? WindowManager.LayoutParams ?: return
         val w = screenSize(wm).first
         val gap = dp(6)
+        val shadowRoom = dp(8)
+        val orbLeft = ball.x + shadowRoom
+        val orbRight = ball.x + ball.width - shadowRoom
         val onRight = ball.x + ball.width / 2 >= w / 2
         lp.gravity = Gravity.TOP or if (onRight) Gravity.END else Gravity.START
-        lp.x = if (onRight) w - ball.x + gap else ball.x + ball.width + gap
+        lp.x = if (onRight) w - orbLeft + gap else orbRight + gap
         lp.y = ball.y + (ball.height - lp.height) / 2
         c.maxWidth = minOf(dp(240), w - ball.width - dp(32))
         runCatching { wm.updateViewLayout(c, lp) }
@@ -257,17 +281,22 @@ class FloatingBallController(
         store.status.map { AgentStatus.focus(it, focused) }.distinctUntilChanged().collectLatest { id ->
             val prev = focused
             focused = id
+            if (prev != id) { cardWindow?.close(); arc?.close() }
+            focusedSession = id
             if (id == null) {
+                val prevLive = prev?.let { runCatching { store.state(it).value }.getOrNull() }
+                focusedTitle = prevLive?.title
                 val end = prev?.let { AgentStatus.of(store.state(it).value, false) as? CapsuleStatus.Ended }
                 if (prev != null && end != null) { showCapsule(prev, end, null); delay(AgentStatus.ENDED_MS) }
+                focusedTitle = null
                 showCapsule(null, null, null)
                 return@collectLatest
             }
-            combine(store.state(id), agentScreen.displays.map { id in it }) { live, agent -> AgentStatus.of(live, agent) }
+            combine(store.state(id), agentScreen.displays.map { id in it }) { live, agent -> live to AgentStatus.of(live, agent) }
                 .distinctUntilChanged()
-                .map { st -> st to (st as? CapsuleStatus.Working)?.takeIf { it.background }?.let { backgroundApp(id) } }
+                .map { (live, st) -> Triple(live.title, st, (st as? CapsuleStatus.Working)?.takeIf { it.background }?.let { backgroundApp(id) }) }
                 .flowOn(Dispatchers.Default)
-                .collect { (st, app) -> showCapsule(id, st, app) }
+                .collect { (title, st, app) -> focusedTitle = title; showCapsule(id, st, app) }
         }
     }
 
@@ -275,19 +304,42 @@ class FloatingBallController(
         agentScreen.current(sessionId)?.let { d -> runCatching { DshAccessibilityService.instance?.packageOn(d) }.getOrNull() }?.let(agentScreen::label)
 
     private fun showCapsule(sessionId: String?, status: CapsuleStatus?, app: String?) {
+        focusedStatus = status
+        // Mika closes the shortcut arc when a task needs the user (or ends) so the card/pill is not covered.
+        if (status == null || status is CapsuleStatus.NeedsYou || status is CapsuleStatus.Ended) arc?.close()
+        (view)?.kind = when (status) {
+            null -> CapsuleBallView.Kind.Idle
+            is CapsuleStatus.Working -> CapsuleBallView.Kind.Working
+            is CapsuleStatus.NeedsYou -> CapsuleBallView.Kind.Needs
+            is CapsuleStatus.Ended -> when (status.end) {
+                CapsuleStatus.End.Done -> CapsuleBallView.Kind.Done
+                CapsuleStatus.End.Stopped -> CapsuleBallView.Kind.Stopped
+                CapsuleStatus.End.Failed -> CapsuleBallView.Kind.Failed
+            }
+        }
+        view?.contentDescription = status?.let { capsuleText(it, app) } ?: service.getString(R.string.app_name)
         val c = capsule ?: return
         capsuleSession = sessionId.takeIf { status != null }
         if (status != null) {
             c.text = capsuleText(status, app)
             c.contentDescription = c.text
-            (c.background as? GradientDrawable)?.setStroke(dp(1), when (status) {
+            val tone = when (status) {
                 is CapsuleStatus.NeedsYou -> COLOR_NEEDS_YOU
                 is CapsuleStatus.Working -> COLOR_WORKING
                 is CapsuleStatus.Ended -> when (status.end) {
                     CapsuleStatus.End.Done -> COLOR_DONE; CapsuleStatus.End.Stopped -> COLOR_STOPPED; CapsuleStatus.End.Failed -> COLOR_FAILED
                 }
-            })
+            }
+            c.setTextColor(if (status is CapsuleStatus.NeedsYou) COLOR_NEEDS_YOU else 0xFFFFFFFF.toInt())
+            val dot = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(tone)
+                setSize(dp(8), dp(8))
+            }
+            c.setCompoundDrawablesRelativeWithIntrinsicBounds(dot, null, null, null)
             placeCapsule()
+        } else {
+            c.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, null, null)
         }
         render()
     }
@@ -345,7 +397,8 @@ class FloatingBallController(
         var counted = false
         try {
             val wait = withContext(Dispatchers.Main.immediate) {
-                if (shotHides++ == 0) hiddenAt = if (listOfNotNull(view, capsule, border).any { it.visibility == View.VISIBLE }) SystemClock.elapsedRealtime() else 0L
+                if (shotHides++ == 0) hiddenAt = if (listOfNotNull(view, capsule, border).any { it.visibility == View.VISIBLE } || cardWindow?.isVisible() == true || arc?.isVisible() == true)
+                    SystemClock.elapsedRealtime() else 0L
                 counted = true
                 render()
                 if (hiddenAt == 0L) 0L else hiddenAt + SHOT_HIDE_MS - SystemClock.elapsedRealtime()
@@ -359,16 +412,8 @@ class FloatingBallController(
 
     private fun show(waiting: String?, running: Boolean) {
         val v = view ?: return
-        v.setImageResource(when { waiting != null -> R.drawable.ic_ball_attention; running -> R.drawable.ic_ball_working; else -> R.drawable.ic_ball })
+        // The CapsuleBallView draws the working/needs/ended ring; followStatus owns its state.
         v.contentDescription = service.getString(when { waiting != null -> R.string.ball_needs_you; running -> R.string.ball_working; else -> R.string.app_name })
-        if (running && waiting == null) {
-            if (pulse == null) pulse = ObjectAnimator.ofFloat(v, View.ALPHA, 0.85f, 0.45f).apply {
-                duration = 900; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE; start()
-            }
-        } else {
-            pulse?.cancel(); pulse = null
-            v.alpha = 0.85f
-        }
     }
 
     /** Captures the main screen (screenshot without the ball, plus its text) and opens the quick panel with it attached. */
@@ -393,16 +438,103 @@ class FloatingBallController(
         val lp = v.layoutParams as? WindowManager.LayoutParams ?: return
         val wm = service.getSystemService(WindowManager::class.java)
         val (w, h) = screenSize(wm)
-        val margin = (8 * service.resources.displayMetrics.density).toInt()
+        val margin = dp(4)
         lp.x = if (lp.x + lp.width / 2 < w / 2) margin else w - lp.width - margin
         lp.y = lp.y.coerceIn(0, (h - lp.height).coerceAtLeast(0))
         runCatching { wm.updateViewLayout(v, lp) }
         placeCapsule()
         border?.let { b -> (b.layoutParams as? WindowManager.LayoutParams)?.let { blp -> blp.width = w; blp.height = h; runCatching { wm.updateViewLayout(b, blp) } } }
+        cardWindow?.onConfigurationChanged()
+        if (arc?.isShowing == true) arc?.close()
     }
 
-    /** A tap: the conversation waiting for the user or running (never a new one while a task runs, #39), else the quick panel. */
-    private fun open() = go(TapTargets.ball(store.status.value, capsuleSession, QuickActivity.panelSession(service)))
+    /**
+     * A tap on the ball/capsule (Mika logic): if a task needs the user, open its card; otherwise
+     * fan out the shortcut arc. A tap while the card is up dismisses it; the arc is handled by the
+     * arc window itself. If the arc cannot be shown, fall back to the quick panel.
+     */
+    private fun open() {
+        if (cardWindow?.isShowing == true) { cardWindow?.close(); return }
+        if (focusedStatus is CapsuleStatus.NeedsYou) {
+            if (toggleCard(focusedSession ?: capsuleSession)) return
+        }
+        openArc()
+    }
+
+    /** Expand the Mika-style shortcut arc from the current ball position. */
+    private fun openArc() {
+        if (destroyed || inFront || !enabled) return
+        val b = view?.layoutParams as? WindowManager.LayoutParams ?: return
+        val (screenW, screenH) = screenSize(wm)
+        val status = focusedStatus
+        val items = ArrayList<FloatingBallArc.Item>()
+        if (status != null) {
+            val title = focusedTitle?.trim()?.takeIf { it.isNotEmpty() }
+            val ended = status is CapsuleStatus.Ended
+            val label = when {
+                ended -> title?.let { service.getString(R.string.ball_arc_status_result, it) }
+                    ?: service.getString(R.string.ball_arc_status_result_untitled)
+                else -> title?.let { service.getString(R.string.ball_arc_status_progress, it) }
+                    ?: service.getString(R.string.ball_arc_status_progress_untitled)
+            }
+            val icon = when (status) {
+                is CapsuleStatus.Ended -> when (status.end) {
+                    CapsuleStatus.End.Done -> R.drawable.dsw_check_circle_outline
+                    CapsuleStatus.End.Failed -> R.drawable.dsw_warning_outline
+                    CapsuleStatus.End.Stopped -> R.drawable.dsw_stop_fill
+                }
+                is CapsuleStatus.NeedsYou -> R.drawable.dsw_warning_outline
+                is CapsuleStatus.Working -> R.drawable.dsw_sparkle
+            }
+            val tone = if (status is CapsuleStatus.Ended && status.end == CapsuleStatus.End.Done) FloatingBallArc.Tone.Done
+            else FloatingBallArc.Tone.Status
+            items += FloatingBallArc.Item(label, icon, tone) {
+                closeArc()
+                toggleCard(focusedSession ?: capsuleSession)
+            }
+        }
+        items += FloatingBallArc.Item(service.getString(R.string.ball_arc_ask_screen), R.drawable.dsw_camera_outline, FloatingBallArc.Tone.Primary) {
+            sendScreen()
+        }
+        items += FloatingBallArc.Item(service.getString(R.string.ball_arc_talk), R.drawable.dsw_microphone_outline) { openVoice() }
+        items += FloatingBallArc.Item(service.getString(R.string.ball_arc_type), R.drawable.dsw_keyboard_outline) {
+            go(TapTargets.ball(store.status.value, capsuleSession, QuickActivity.panelSession(service)))
+        }
+        items += FloatingBallArc.Item(service.getString(R.string.ball_arc_new_chat), R.drawable.dsw_new_chat_outline) {
+            ActivityStarts.start(service, Intent(service, MainActivity::class.java).putExtra(MainActivity.EXTRA_NEW_SESSION, true))
+        }
+        items += FloatingBallArc.Item(service.getString(R.string.ball_arc_hide), R.drawable.dsw_eye_off_outline, FloatingBallArc.Tone.Quiet) {
+            scope.launch { runCatching { settings.setFloatingBall(false) } }
+            Toast.makeText(service, R.string.ball_arc_hide_toast, Toast.LENGTH_LONG).show()
+        }
+        val sideRight = b.x + b.width / 2 >= screenW / 2
+        val a = arc ?: FloatingBallArc(service, wm) { render() }.also { arc = it }
+        if (a.show(items, sideRight, b.x + b.width / 2, b.y + b.height / 2, screenW, screenH)) {
+            render()
+        } else {
+            go(TapTargets.ball(store.status.value, capsuleSession, QuickActivity.panelSession(service)))
+        }
+    }
+
+    private fun closeArc() = arc?.close()
+
+    /** Open the task card, or close it if that task's card is already up. */
+    private fun toggleCard(id: String?): Boolean {
+        if (id == null) return false
+        val current = cardWindow
+        if (current != null && current.isShowing && current.shownSession() == id) {
+            current.close()
+            return true
+        }
+        val c = current ?: FloatingBallCard(
+            service, wm, store, agentScreen, scope,
+            statusText = { status, app -> capsuleText(status, app) },
+            openSession = { sid -> go(TapTarget.Conversation(sid)) },
+        ).also { cardWindow = it }
+        if (!c.show(id)) return false
+        render()
+        return true
+    }
 
     private fun go(target: TapTarget) = ActivityStarts.start(service, when (target) {
         is TapTarget.Conversation -> Intent(service, MainActivity::class.java).putExtra(MainActivity.EXTRA_SESSION, target.sessionId)
@@ -414,10 +546,11 @@ class FloatingBallController(
     fun stop() {
         destroyed = true
         if (active === this) active = null
+        cardWindow?.close(); cardWindow = null
+        arc?.close(); arc = null
         singleTapCb?.let { view?.removeCallbacks(it) }; singleTapCb = null
         longPressCb?.let { view?.removeCallbacks(it) }; longPressCb = null
         scope.cancel()
-        pulse?.cancel(); pulse = null
         borderPulse?.cancel(); borderPulse = null
         ProcessLifecycleOwner.get().lifecycle.removeObserver(appInFront)
         val wm = service.getSystemService(WindowManager::class.java)

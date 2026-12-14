@@ -20,11 +20,11 @@
     <string name="agent_screen_setting">在后台屏操作 App</string>
     <string name="agent_screen_setting_desc">有 Shizuku 时，智能体在看不见的后台屏上打开和操作 App，不占用你的屏幕</string>
     <string name="agent_pip_title">虚拟屏</string>
-    <string name="agent_pip_auto">智能体控制中</string>
-    <string name="agent_pip_manual">你正在控制</string>
-    <string name="agent_pip_apply">申请控制</string>
+    <string name="agent_pip_auto">智能体操作 · 点击接管</string>
+    <string name="agent_pip_manual">你在操作 · 点击交回</string>
+    <string name="agent_pip_apply">我来操作</string>
     <string name="agent_pip_requesting">正在申请控制…</string>
-    <string name="agent_pip_continue">继续</string>
+    <string name="agent_pip_continue">交回给智能体</string>
     <string name="agent_pip_input_hint">输入到虚拟屏</string>
     <string name="agent_pip_type">输入</string>
     <string name="agent_pip_back">返回</string>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ball_arc_open_shortcuts">Open shortcuts</string>
+    <string name="ball_arc_status_progress">See progress · %1$s</string>
+    <string name="ball_arc_status_progress_untitled">See progress</string>
+    <string name="ball_arc_status_result">See result · %1$s</string>
+    <string name="ball_arc_status_result_untitled">See result</string>
+    <string name="ball_arc_ask_screen">Ask about this screen</string>
+    <string name="ball_arc_talk">Talk</string>
+    <string name="ball_arc_type">Type</string>
+    <string name="ball_arc_new_chat">New chat</string>
+    <string name="ball_arc_hide">Hide</string>
+    <string name="ball_arc_collapse">Collapse</string>
+    <string name="ball_arc_hide_toast">Floating button hidden. Re-enable it in DSH settings.</string>
+</resources>

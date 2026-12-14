@@ -177,11 +177,20 @@ fun AgentPip(vm: HomeViewModel, displayId: Int, control: ScreenControl.State, mo
                     ScreenControl.Mode.Auto -> R.string.agent_pip_auto
                     ScreenControl.Mode.Requesting -> R.string.agent_pip_requesting
                     ScreenControl.Mode.Manual -> R.string.agent_pip_manual
-                }), Modifier.weight(1f), style = DshType.xxs12, color = if (manual) c.business else c.labelSecondary, maxLines = 1)
+                }), Modifier.weight(1f), style = DshType.xxs12, color = if (manual) c.business else c.labelSecondary, maxLines = 2)
+                // Mika's PiP uses a finger-shaped toggle: grey when the agent operates, blue when the
+                // user holds the screen; the same chip hands control back on the second tap.
+                val controlLabel = stringResource(if (manual) R.string.agent_pip_continue else R.string.agent_pip_apply)
                 when (control.mode) {
-                    ScreenControl.Mode.Auto -> PipAction(stringResource(R.string.agent_pip_apply), R.drawable.dsw_user_outline, onClick = { vm.requestScreenControl() })
-                    ScreenControl.Mode.Requesting -> Spinner(size = 12.dp)
-                    ScreenControl.Mode.Manual -> PipAction(stringResource(R.string.agent_pip_continue), R.drawable.dsw_play_outline, onClick = { vm.continueScreenControl() })
+                    ScreenControl.Mode.Auto -> PipControlToggle(
+                        label = controlLabel, active = false, enabled = true,
+                        onClick = { vm.requestScreenControl() },
+                    )
+                    ScreenControl.Mode.Requesting -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) { Spinner(size = 12.dp) }
+                    ScreenControl.Mode.Manual -> PipControlToggle(
+                        label = controlLabel, active = true, enabled = true,
+                        onClick = { vm.continueScreenControl() },
+                    )
                 }
             }
 
@@ -220,6 +229,22 @@ private fun PipAction(label: String, icon: Int, enabled: Boolean = true, onClick
         .padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
         DIcon(icon, size = 12.dp, tint = if (enabled) c.labelPrimary else c.labelCaption)
         Text(label, style = DshType.xxs12m, color = if (enabled) c.labelPrimary else c.labelCaption, maxLines = 1)
+    }
+}
+
+/** Mika-style finger toggle for the virtual screen (grey: agent; blue: you are in control). */
+@Composable
+private fun PipControlToggle(label: String, active: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val c = Dsh.colors
+    Box(
+        Modifier.size(28.dp).clip(CircleShape).background(if (active) c.business else c.selector),
+        contentAlignment = Alignment.Center,
+    ) {
+        IconBtn(
+            R.drawable.dsw_touch_control_outline, onClick, enabled = enabled,
+            contentDescription = label, size = 28.dp, iconSize = 15.dp, shape = CircleShape,
+            tint = if (active) androidx.compose.ui.graphics.Color.White else c.labelPrimary,
+        )
     }
 }
 
