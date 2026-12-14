@@ -128,7 +128,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 
 - 单元测试：`:app:testDebugUnitTest`（排除 host-broken `RemoteRuntimeTest`）**655 passed / 1 skipped / 0 failed**；
   新增 `AgentPipSizingTest` 25 项、`AgentPipPrefsTest` 8 项、`AgentDisplayRecoveryTest` 的 `idleReleaseWaitsUntilDshIsInTheBackground`、`LaunchPolicyTest` 6 项（`screen=main` 冲突 + 跨会话 owner）、`AskConflictTest` 5 项（Approval/Question/Running/子代理/空闲）、`ScreenCaptureBudgetTest` 5 项（上限/去重/新回合/无 turn key/哈希）、`ScreenCaptureCropTest` 5 项（裁剪/钳制/边界）。
-- JS：`node --test js/test/prompt.test.mjs js/test/experience.test.mjs` **14/14**；`hardline.test.mjs + prompt + guard-ask` 共 **112/112**（含 `display-move` 正反例、受限 `am` 允许例）。
+- JS：`node --test js/test/prompt.test.mjs js/test/experience.test.mjs` **14/14**；`hardline.test.mjs + prompt + guard-ask` 共 **107/107**（含 `display-move` 正反例、受限 `am` 允许例）；四个 JS 文件合计 **112/112**。
 - **Engine 重建（2026-12-15 06:41）**：`js/build-engine.sh` 在 macOS bash 3.2 下因 `mapfile` 失败（且 Homebrew `tar` 链接的 liblzma 缺失，改用 `/usr/bin/tar` 的 PATH）；已把 `mapfile` 改为 `while read` 兼容（`2a1c1d3`），成功重建 engine `0.2.2-rc.5-a524f44dd0b`（sha256 `cbfb33c6…`），替换原先 `0.2.1-rc.5-a3222e7ad23` 的旧 bundle。**旧 LaunchGuard/Ownership APK 不含新提示词/hardline；只有当前 `EngineHardline` 包包含。**
 - 构建：`:app:assembleDebug -Pdsh.fetchShizuku=false` 成功；当前 APK `DSH-Android-Mika控制-调试-2026-12-15-ShotCrop.apk`（149,775,301 bytes，sha256 `2e25426cb64a7c60a6e8b98555a0482faea69c1d634aa0abc62f59cc72730da7`，engine 同 `0.2.2-rc.5-a524f44dd0b`）；`ShotBudget` `088da8f4…`/`IdleHold` `8e461130…`/`AskGuard` `c5db772b…`/`EngineHardline` `f0b8db3e…`/Ownership `10579198…`/LaunchGuard `9b6c224f…`/PiP `2506defe…` 保留。
 
