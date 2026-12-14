@@ -682,10 +682,8 @@ class ScreenTools @Inject constructor(
                 string("kind", "Kind of step", required = true, enum = KINDS.split(", "))
                 screen()
             }, timeoutMs = ToolDescriptor.UNLOCK_TIMEOUT_MS) {
-            override suspend fun invoke(args: JsonObject, call: CallContext): ToolResult {
-                screenControl.blocked(call.sessionId)?.let { return blockedResult(it) }
-                return takeover(call, agent.target(call.sessionId, args.str("screen")), name, args.reqStr("reason"), args.str("kind") ?: "other")
-            }
+            override suspend fun invoke(args: JsonObject, call: CallContext): ToolResult =
+                takeover(call, agent.target(call.sessionId, args.str("screen")), name, args.reqStr("reason"), args.str("kind") ?: "other")
         },
     )
 

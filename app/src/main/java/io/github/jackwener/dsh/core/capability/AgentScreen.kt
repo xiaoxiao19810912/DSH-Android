@@ -430,6 +430,7 @@ class AgentScreen @Inject constructor(
      */
     suspend fun takeUserApp(sessionId: String): TakeUserAppResult {
         val target = target(sessionId, null, create = true)
+        if (target.off != null) return TakeUserAppResult.Failed("agent_display_off", target.off)
         if (!target.agent) {
             val message = target.off ?: target.note ?: unavailableReason() ?: "The agent screen is not available."
             return TakeUserAppResult.Failed(if (target.off != null) "agent_display_off" else "agent_display_unavailable", message)
