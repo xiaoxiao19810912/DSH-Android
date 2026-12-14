@@ -1,4 +1,4 @@
-# Mika 控制流与界面迁移记录（2026-12-14）
+# Mika 控制流与界面迁移记录（2026-12-14，2026-12-15 追加）
 
 本次把 Mika 的主屏/虚拟屏控制、无障碍悬浮按钮宿主、申请控制、虚拟屏输入、帧管线、胶囊卡片/扇形菜单与状态栏迁入 DSH。参照：
 Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat/ui/AgentPip.kt`、`chat/ui/InteractiveOperationScreen.kt`、
@@ -10,9 +10,12 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - 分支：`feat/mika-control-migration`（基于 `origin/main` `9dda8b0`），未合并、未推送 `main`。
 - 代码提交：`4183fef`（模型工具/接管）、`bf66333`（申请控制/小窗/无障碍宿主/状态栏）、`80af7cf`、`8bc9172`（文档与收尾）、
   `08f02bb`（App 进程帧管线 + 状态栏主线程修复 + 无障碍判定修复）、`937edac`（Mika 胶囊 UI / 扇形菜单 / 手指控制 / 卡片）、
-  `4058982`（浮层启动 Activity 的 shell 回退）。
-- 未创建版本 tag、未改 `versionCode/versionName`、未发 release。
-- 经用户明确允许，已于 2026-12-14 卸载正式版 `io.github.jackwener.dsh` 并安装本轮 debug 包（会丢 App 数据）。当前设备上运行的是 debug 包。
+  `4058982`（浮层启动 Activity 的 shell 回退）、`5b377f4`（扇形入口切 DSH 主界面 + 状态栏镜像真机，WIP）、
+  `99caaa3`（PiP 全区域拖动/缩放记忆/放大还原 + 空闲释放前台保护 + 语音目标会话）。
+- 未创建版本 tag、未改 `versionCode/versionName`、未发 release；版本仍为 `0.3.11` debug。
+- 经用户明确允许，已于 2026-12-14 卸载正式版 `io.github.jackwener.dsh` 并安装本轮 debug 包（会丢 App 数据）。当前真机仍是 debug 包。
+- 产物：旧基线 `DSH-Android-Mika控制-调试-2026-12-14.apk`（`1479e869…`）、WIP `…-2026-12-15-WIP.apk`（`3fa5001d…`）、
+  当前代码 `99caaa3` 的 `…-2026-12-15-PiP.apk`（`2506defe…`，06:21 构建）。**该最新包已装 Android 16 仿真机；真机仍是 `3fa5001d` 的旧 WIP，本轮未动真机。**
 
 ## 已实现
 
@@ -34,10 +37,13 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
   - 控制期间持有 agent screen，不放空闲回收；会话切换、显示消失、关闭会话时结束；
   - 纯状态机 `ManualGate` 有单元测试。
 - 对话页小窗 `AgentPip`（替代旧 `AgentPreview` 顶部条）：
-  - 实时帧、拖动、收起/展开、贴边约束；
+  - 实时帧、**未接管时整窗任意非控件区域按住即可拖动**（标题/预览/状态/空白；Manual 时预览让给虚拟屏触控注入，标题/状态仍可拖）、贴边约束；
+  - **自由缩放与记忆**：底部缩放手柄（宽 104–300dp、高随帧比例，按屏幕/实测 chrome 拟合），顶部“放大/还原”按钮一键最大化；宽度/最大化状态全局存 `agent_pip` SharedPreferences（跨会话/进程；长按手柄或放大按钮恢复默认 156dp）；收起按钮 28dp → 36dp 热区 + 18dp 图标，折叠态 44dp 圆钮保留；
+  - 无 frame 时按 0.46 比例；窄窗 Manual 操作行自动切图标按钮；未做双指 pinch（避免抢 Manual 注入/整窗拖动）。
   - **手指形控制钮**（Mika `TouchControl` 形状）：灰色表示智能体操作，点一下进入 Manual 后变蓝并显示“你在操作 · 点击交回”，再点一下交回智能体；对应文案三语同步；
   - 取得控制后才开启触摸/滑动、返回、文字、语音；文字只输入虚拟屏焦点字段，不发送到聊天；语音复用 DSH 识别，填小窗草稿；
-  - 目标 App 自己的相机/麦克风仍由它自己的界面使用，不新增 DSH CAMERA 权限；支持出错状态。
+  - 语音/打字入口现在统一打开 DSH 主界面新会话：`HomeViewModel.requestListen(targetSessionId)` 带目标会话，只有新会话 Composer 会消费；MainActivity 将 pendingSession/pendingNew/pendingComposer 合并为一个顺序 effect，避免旧 Composer 抢启动或旧请求跨会话自动听写；长按球语音也走主界面（会新建会话，待确认是否保留）；
+  - 目标 App 自己的相机/麦克风仍由它自己的界面使用，不新增 DSH CAMERA 权限；支持出错状态；**未实现“权限帮助”按钮**（目标 App 缺 CAMERA/RECORD_AUDIO 时走其自身权限弹窗；见“差异”）。
 
 ### 帧管线与虚拟屏状态栏
 
@@ -46,9 +52,11 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
   - 旧 Shizuku 进程或 Surface 被拒绝时回退到 shell 自有 ImageReader（旧路径仍可用）；
   - 释放/重建时释放对应 reader 与 VirtualDisplay；帧不再跨 Binder 传 JPEG。
 - 虚拟屏状态栏 `core/screen/StatusBarWindows.kt`（Mika-dev 适配）：
-  - 真实窗口显示时间与电量百分比/电池条，系统截屏可见；
-  - **主线程修复**：`attachStatusBar` 通过 `withContext(Dispatchers.Main.immediate)` 挂载，`StatusBarWindow.remove` 在后台线程调用时会投递回主线程等待；之前从工具协程直接 `addView` 导致静默失败，真机上完全没有状态栏；
-  - 建屏后挂载，release/recreate 前移除；`SYSTEM_ALERT_WINDOW` 缺失时不阻塞建屏。
+  - **2026-12-15 起改为镜像真机状态栏**：`DshAccessibilityService.rawScreenshot()` 截主屏顶栏（不隐藏浮层、不闪球），`maskStatusBar` 取中位亮度做背景 mask，`AgentDisplay.topLuma` 按虚拟 App 顶部亮度选深/白图标；时间、通知、5G/Wi-Fi、电池、充电图标跟随主屏；只在 DSH 前台时采集，避免采到其他 App 顶栏或浮层；首帧重试 1s、之后 5s 刷新。
+  - 窗口优先 `TYPE_ACCESSIBILITY_OVERLAY`（用无障碍 service 的 display context），规避 HyperOS 对 `TYPE_APPLICATION_OVERLAY` 的 **alpha 0.8 限幅**；失败回退应用 overlay（旧自绘条，仍 0.8）；主线程 add/remove 生命周期保持。
+  - 高度取 `max(framework status_bar_height, 5.4%)`（本机 150px）；透明图标层、不画底色，浅色页深色图标、深色页白图标；旧 143px「深底+时间+电量」改为首帧前/截图失败回退。
+  - 已知限制：虚拟屏无 SystemUI insets，App 顶部内容可能贴近/压到状态栏（Settings 首页干净，Mi 账号页返回/扫描按钮会靠近）；不是真正 SystemUI，时间/网络最多滞后 5s、彩色通知图标会单色化；DSH 后台时保留旧镜像/回退。
+  - **主线程修复**：`attachStatusBar` 通过 `withContext(Dispatchers.Main.immediate)` 挂载，`StatusBarWindow.remove` 在后台线程调用时会投递回主线程等待；建屏后挂载，release/recreate 前移除；`SYSTEM_ALERT_WINDOW` 缺失时不阻塞建屏。
 - 无障碍启用判定 `PermissionCatalog.a11yEnabled` 改为用 `ComponentName.unflattenFromString` 比较包名+类名，兼容系统保存的短组件名（`pkg/.service...`）。
 
 ### 无障碍悬浮按钮与胶囊 UI
@@ -58,7 +66,8 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - **Mika 风格球/胶囊**：`CapsuleBallView` 绘制 40dp 玻璃球（56dp 窗口留阴影边）、DSH 标志与状态环（工作中蓝色旋转弧、需要你橙色呼吸环、完成/失败/停止分别为绿/红/灰）；
   状态胶囊改为 40dp 高、圆角玻璃 pill，带状态圆点、状态色文字与描边。
 - **Mika 风格子按钮扇形**：点击球/胶囊（未等待用户时）展开 `FloatingBallArc`，沿停靠边从球心生长：
-  状态入口（进行中/刚结束，带任务标题）、问这一屏（截当前主屏）、说话（长按语音入口）、打字（快捷面板）、新对话、隐藏（关闭悬浮球设置并有提示）；
+  状态入口（进行中/刚结束，带任务标题）、问这一屏、说话、打字、新对话、隐藏（关闭悬浮球设置并有提示）；
+  **2026-12-15 用户反馈后改为全部切 DSH 主界面**：问这一屏先 `AgentScreen.takeUserApp(新会话 id)` 把当前主屏 App 移入新会话虚拟屏，再打开 `MainActivity`（`EXTRA_SESSION=id`，`EXTRA_COMPOSER=type` 聚焦，PiP 显示该 App）；Home/DSH 自身无法搬时释放槽位并提示 `ball_arc_ask_no_app`、开新对话；说话/打字/新对话打开主界面新会话，说话带 `EXTRA_COMPOSER=voice`，打字带 `type`。长按球语音复用主界面 voice（会新建会话）。双击发当前屏仍走 QuickActivity 截图（本轮未改）。
   点击空白或再点外面收起；展开时隐藏球/胶囊/卡片；DSH 自身截图隐藏扇形。
   - 这些入口会启动 Activity；HyperOS 会以 `Abort background activity starts` 拒绝 PendingIntent 的后台启动，所以先用 Shizuku/ADB shell 的 `am start`（uid 2000），无 shell 时再退回 `ActivityStarts`（`4058982`）。
 - **胶囊卡片** `FloatingBallCard`：
@@ -70,12 +79,15 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 ## 与 Mika 的差异（当前阶段未完全对齐的项）
 
 - **胶囊卡片仍非逐项完整**：问题自由文本答案、权限内联授权/去授权、卡片内文本输入/语音输入尚未迁入；权限卡片目前“拒绝/打开会话”，自由文本问题回退到打开会话；卡片预览尚未在真机单独验收。
-- **PiP 仍是 DSH 紧凑小窗布局**：手指控制、蓝色状态、状态栏与手动输入已对齐，但未搬 Mika `OperationScreenPane` 的完整工具栏（静音/返回/关闭/分栏/窗口尺寸等）。
+- **PiP 仍是 DSH 紧凑小窗布局**：手指控制、蓝色状态、状态栏、手动输入、整窗拖动、自由缩放/放大/还原已对齐；但未搬 Mika `OperationScreenPane` 的完整工具栏（静音/返回/关闭/分栏）、Mika expanded 全屏压暗模式、双击/边缘吸附与弹簧、双指 pinch（用底部手柄 + 放大按钮替代）。
 - **扇形入口是 DSH 映射版**：仅“状态、问这一屏、说话、打字、新对话、隐藏”，未搬 Mika 的常用任务/收藏、小应用、语音通话、教 Mika、打开 Mika 及入口自定义/排序/拖拽；隐藏会关闭悬浮球设置，需在 DSH 设置重新开启。
 - **无流式多指输入**：用户控制通过无障碍手势或 shell `input -d` 发出点击/拖动；Mika 的 AIDL 流式多指/按压通道未迁入。
-- **无横竖屏/分栏 resize**：DSH 仍按主屏尺寸建固定虚拟屏；Mika 的 `resizeScreen`、两栏调整未迁入。
-- **相机**：采用目标 App 自带的相机/权限界面；DSH 不注入伪造相机画面、不新增 CAMERA 权限。
-- **状态栏内容**：仅时间/电量百分比/电池条，与 Mika `StatusBarWindows` 一致；无 5G/Wi-Fi/通知图标。
+- **无横竖屏/分栏 resize**：DSH 仍按主屏尺寸建固定虚拟屏；Mika 的 `resizeScreen`、两栏调整未迁入（PiP 自身可缩放，虚拟屏分辨率不变）。
+- **相机/麦克风**：采用目标 App 自带的相机/权限界面；DSH 不注入伪造相机画面、不新增 CAMERA 权限。**未实现小窗“权限帮助”按钮**（Shizuku `pm grant` 仅对顶层包、显式点击）；目标 App 缺 `CAMERA`/`RECORD_AUDIO` 时走它自己的权限弹窗；尚未在真机实测虚拟屏内拍照/录音。
+- **状态栏**：2026-12-15 起改为镜像主屏真实状态栏（时间、通知、5G/Wi-Fi、电池、充电；自适应深浅图标）。仍不是 SystemUI、无 insets；彩色通知图标单色化、时间最多滞后 5s；DSH 后台时保留旧镜像/回退。
+- **空闲交还残留**：DSH 退后台后 10 分钟，`fromUser` 任务仍会被 `release` 搬回主屏并置前；需后续不置前/确认策略。
+- **跨会话/同包互斥**：同一 App/任务可被两个会话同时操作（2026-12-15 斗地主 42c+7f15 抢屏），尚无任务所有权/仲裁；`app_launch(screen=main)` 对已在虚拟屏的 App 仍可能实际留在虚拟屏却返回“已在用户屏打开”的误导结果。
+- **截屏/长时操作策略**：无图片预算/去重/裁剪/倒计时提醒/游戏 guide；模型可能高频截屏并因长思考触发游戏托管（分析报告 §4/§6.4）。
 - **DSH 引擎约束**：每会话一块屏、10 分钟回收/holds 保留；不搬 Mika 任务队列/无超时等待。
 
 ## 验证结果（2026-12-14）
@@ -107,13 +119,35 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - 胶囊卡片（最终版）的审批、接管、权限、运行/结束动作与实时预览未逐项在真机点验；问题卡片在较早调试构建上验证过选项与提交结构。
 - 横竖屏/尺寸变化、多指、权限撤销、DSH 自身截图隐藏扇形等矩阵项未验（右停靠扇形已通过截图/点击验证）。
 
+## 验证结果（2026-12-15 追加）
+
+### 自动化
+
+- 单元测试：`:app:testDebugUnitTest`（排除 host-broken `RemoteRuntimeTest`）**634 passed / 1 skipped / 0 failed**；
+  新增 `AgentPipSizingTest` 25 项、`AgentPipPrefsTest` 8 项、`AgentDisplayRecoveryTest` 的 `idleReleaseWaitsUntilDshIsInTheBackground` 等。
+- JS：`node --test js/test/prompt.test.mjs js/test/experience.test.mjs` **13/13**。
+- 构建：`:app:assembleDebug -Pdsh.fetchShizuku=false` 成功；当前 APK `DSH-Android-Mika控制-调试-2026-12-15-PiP.apk`（123,709,414 bytes，sha256 `2506defe31c2a065665677aebf0c2390eba43460059c104dd230ddd1eb9f26e1`）。
+
+### 真机（`b101ea52`，2026-12-14 基线，仍有效）
+
+- 2026-12-14 已验：虚拟屏帧/PiP、申请控制/Manual 互斥、胶囊/扇形/手指控制、HyperOS shell 启动回退、旧版状态栏窗口/系统截屏。
+- 2026-12-15 用户真机操作暴露并已修复/分析：状态栏镜像与 0.8 alpha、问这一屏搬虚拟屏+新会话、空闲释放交还导致 06:00:05 全屏、语音跨会话自动听写、斗地主任务双会话抢屏/托管/高频截屏（详见 `分析-斗地主任务-2026-12-15/分析报告.md`）。
+
+### 仿真机（`emulator-5554`，AVD `dsh_emu_api36`，Android 16 arm64，2026-12-15）
+
+- 冷启动约 47s；装 DSH `3fa5001d` WIP 与 `2506defe` PiP 包；Shizuku 13.6.0 adb 模式 Ready、无障碍 Bound、Overlay 允许；
+- 建 `dsh-agent` display 2/3（TRUSTED/OWN_DISPLAY_GROUP/OWN_FOCUS），Settings 在虚拟屏，PiP 实时显示，`screen_read`/`screen_tap` 工作；mock-llm 驱动工具链；
+- **PiP 验收**（`验收截图-2026-12-15-PiP仿真机/说明.md`）：预览区拖动整窗、收起/展开、手柄缩放 156→211.89dp、放大/还原、`force-stop` 重启后记忆 212dp、Manual 蓝色接管/输入区、Manual 预览滑动不移动窗口、标题栏仍可拖；
+- 仿真机不能复现 HyperOS 后台启动/overlay alpha/语音/相机/真实模型；真实模型需 Key；虚拟屏 `screencap -d` 不可用。详见 `分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`。
+
 ## 变更文件速查
 
 - 工具/控制：`AgentScreen.kt`、`ScreenTools.kt`、`ScreenControl.kt`、`DshAccessibilityService.kt`
 - 帧/状态栏：`AgentDisplay.kt`（新）、`IShellService.aidl`、`ShellUserService.kt`、`StatusBarWindows.kt`（新）
-- 小窗/输入：`AgentPip.kt`、`HomeScreen.kt`、`ConversationViewModel.kt`
+- 小窗/输入：`AgentPip.kt`、`AgentPipSizing.kt`（新）、`AgentPipPrefs.kt`（新）、`HomeScreen.kt`、`ConversationViewModel.kt`、`MainActivity.kt`
 - 无障碍宿主/胶囊：`FloatingBallController.kt`、`FloatingBallCard.kt`（新）、`FloatingBallArc.kt`（新）、`CapsuleBallView.kt`（新）、`DshAccessibilityService.kt`
 - 设置/权限：`PermissionCatalog.kt`、`SettingsScreen.kt`、`SettingsViewModel.kt`
 - 资源：`dsw_touch_control_outline.xml`、`dsw_keyboard_outline.xml`、`dsw_eye_off_outline.xml`（新）、三语 `strings_agent_screen.xml` / `strings_capsule_arc.xml`
 - 文档/提示：`AGENT-SCREEN-V2.md`、`ARCHITECTURE.md`、`plugin-guard/index.js`、`experience.js`
-- 测试：`UserAppHandoffTest.kt`、`ScreenControlGateTest.kt`、`CapabilityListTest.kt`、`PermissionCatalogTest.kt`（新）、JS prompt/experience tests
+- 测试：`UserAppHandoffTest.kt`、`ScreenControlGateTest.kt`、`CapabilityListTest.kt`、`PermissionCatalogTest.kt`、`AgentPipSizingTest.kt`（新）、`AgentPipPrefsTest.kt`（新）、`AgentDisplayRecoveryTest.kt`（补）、JS prompt/experience tests
+- 2026-12-15 报告/证据：`分析-斗地主任务-2026-12-15/分析报告.md`、`分析-仿真手机测试-2026-12-15/仿真手机测试可行性.md`、`验收截图-2026-12-15-PiP仿真机/`

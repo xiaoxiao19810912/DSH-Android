@@ -38,6 +38,30 @@
 - 用户反馈扇形图标“点击没反应”；`logcat` 显示 `ActivityTaskManager: Abort background activity starts from 10486`，即使 `ActivityStarts` 已使用 `PendingIntent` + `MODE_BACKGROUND_ACTIVITY_START_ALLOWED` 且 `BAL_ALLOW_SAW_PERMISSION`。`4058982` 注入 `DeviceShell`，先 `am start`（uid 2000），无 shell 才退回 `ActivityStarts`；之后问这一屏/说话/打字/新对话/隐藏均在真机验证。
 - Seen 1× (2026-12-14, Xiaomi Android 17 真机).
 
+**虚拟屏状态栏不能只靠应用 overlay 自绘：HyperOS 会把 `TYPE_APPLICATION_OVERLAY` 限到 0.8 alpha，虚拟屏也没有 SystemUI insets；用无障碍 `TYPE_ACCESSIBILITY_OVERLAY` 镜像主屏真实状态栏图标并按虚拟 App 亮度着色，同时把无 insets（App 顶部按钮靠近/重叠）作为已知限制，不要宣称“与真屏完全一致”。**
+- 旧自绘条只有时间+电量、深底白字，用户反馈颜色不一致；`dsh-status-bar` 的 `mAttrs alpha=0.8` / `mShownAlpha=0.8` 是发灰根因。`5b377f4` 改为 `rawScreenshot`→中位亮度 mask→`topLuma` 深浅 tint；`Settings` 首页截图与真屏时间/5G/Wi-Fi/电池一致；Mi 账号页无 insets 的返回/扫描按钮仍会靠近状态栏。详见 `docs/MIKA-CONTROL-MIGRATION.md` 与 `验收截图-2026-12-15/`。
+- Seen 1× (2026-12-15, 真机 23:08–23:11 + 仿真机 PiP).
+
+**虚拟屏空闲释放/交还不能在用户看着 DSH/PiP 时发生：`fromUser`（问这一屏搬入）任务会被 `release` 搬回主屏并置前、强制横屏；必须在 DSH 前台跳过 idle 释放并刷新计时，后台交还仍要另做“不置前/确认/保留”策略。**
+- 2026-12-15 斗地主：05:50:05 停任务，06:00:05.5 7f15 空闲释放先 `moveRootTaskToDisplay(15430,0)`→`moveTaskToFront` 再 release display 19，游戏全屏横屏弹出；42c 的 display 18 因无 `fromUser` 同时释放不弹。`99caaa3` 加 `idleReleaseDue(... appForeground)` 并在前台刷新 `lastUsed`；后台残留记录在 `分析-斗地主任务-2026-12-15/分析报告.md` §3.2/§6.1。
+- Seen 1× (2026-12-15, 真机 06:00 + 单测).
+
+**主界面/小窗的一次性语音、焦点请求必须带目标会话（或等价请求 ID）并在同一顺序 effect 里先新建/打开会话再触发；不能只靠 `handled` 按 session 重置，否则旧请求会让新会话自动听写、旧新 Composer 双启动报“语音识别正忙”。**
+- 2026-12-15：问这一屏传 `EXTRA_COMPOSER=type` 却在 05:46:58.99 自动启动语音；Talk 首次“语音识别正忙”后手动点麦克风正常，均为 `_listenRequest` 跨会话保留 + 新 Composer `handled=0`。`99caaa3` 改 `requestListen(targetSessionId)`、`ComposerSlot` 只消费匹配会话，并合并 MainActivity pendingSession/New/Composer；真机语音复验待做。
+- Seen 1× (2026-12-15, 真机日志 + 代码).
+
+**同一 App/任务被多个会话操作、或 `app_launch(screen=main)` 遇到已在虚拟屏的任务时，工具结果必须与真实显示一致并有任务所有权/仲裁；不要让模型靠 `adb_shell am start --display` 绕行，也不要把“虚拟屏仍在”报成“已在用户屏打开”。**
+- 斗地主 42c+7f15 重叠约 50s，task 15430 被迁 0→19→18→19→0；`app_launch(screen=main)` 实际仍在 display 18 却返回“Launched on user's screen… not in front”，模型遂 `am start --display 0` 造成首次全屏。报告 §6.2/§6.3 给出任务所有权、拒绝/接管与准确结果方案；本轮未实现。
+- Seen 1× (2026-12-15, `分析-斗地主任务-2026-12-15/分析报告.md`).
+
+**限时游戏/视觉任务的截图必须有预算/去重/裁剪与倒计时提示；长思考或反复 `screen_capture` 会让出牌超时进入托管，不能用“最后赢了”掩盖模型没出牌。**
+- 7f15 2.87min 内 14 张 `screen_capture`（另有 30 次 OCR 内部截图）；05:48:18 后思考+找工具约 40s，超过约 21s 倒计时 → 托管；模型 0 张牌由自己打出，靠托管赢了 1 局；第二局未开。报告 §4/§6.4 给出裁剪/帧 hash 去重/图片预算/倒计时 OCR/游戏 guide 方案。
+- Seen 1× (2026-12-15, `分析-斗地主任务-2026-12-15/分析报告.md`).
+
+**用 Android 仿真机测 DSH 时优先选带 SystemUI/Settings 的 AOSP 手机镜像（非 ATD），Shizuku 用 adb 模式 + 应用内 Allow；mock LLM 可覆盖工具链/虚拟屏/PiP，但 HyperOS 限制、语音/相机/真实模型必须回真机；`force-stop` 后无障碍要重新授权并可能留旧提示卡。**
+- `分析-仿真手机测试-2026-12-15/`：AVD `dsh_emu_api36`（API 36 arm64）上 Shizuku Ready、无障碍 Bound、`dsh-agent` display 2/3、Settings 虚拟屏、mock-llm 工具调用；PiP 拖动/缩放/记忆验收见 `验收截图-2026-12-15-PiP仿真机/`。
+- Seen 1× (2026-12-15, 仿真机 `emulator-5554`).
+
 **修复单处输入/焦点/返回栈控件缺陷时，必核对全仓兄弟控件（如 `Composer` 与共享 `DInput`、WebView 弹窗与主页面）并一次性收敛。**
 - `#90` 修复硬件键盘方向键误切焦点时，`924a1ed` 仅改了 `Composer`，同日又在 `8cc43ef` 把设置/搜索/弹窗共用的 `DInput`（57 处调用点）同步迁至 `TextFieldState`；`#49` 登录页弹窗与网页历史返回栈亦分两轮才收口为单处理器（`333e73b` → `7c094e9`）。
 - Seen 2× (2026-11-03, 2026-11-28).
