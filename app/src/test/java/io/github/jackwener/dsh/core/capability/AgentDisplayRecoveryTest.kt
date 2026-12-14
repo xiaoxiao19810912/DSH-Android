@@ -27,6 +27,9 @@ class AgentDisplayRecoveryTest {
         // DSH in front: defer even an old, unheld screen. Releasing a fromUser app would bring it
         // to the front on display 0 (the "virtual screen jumps to full screen after 10 min" bug).
         assertFalse(idleReleaseDue(now, old, holds = 0, appForeground = true))
+        // Even in the background, a screen still holding a task moved from the user's main screen is
+        // kept: handing it back would front it over whatever the user is doing (06:00 斗地主).
+        assertFalse(idleReleaseDue(now, old, holds = 0, appForeground = false, ownsUserTask = true))
     }
 
     @Test fun offStates() {

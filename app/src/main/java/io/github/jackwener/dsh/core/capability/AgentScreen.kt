@@ -138,10 +138,12 @@ class AgentScreen @Inject constructor(
                 // Never idle-release while DSH is on screen. Releasing a screen that still holds a
                 // user's app (fromUser, e.g. the floating ball's 问这一屏) moves that task back to
                 // display 0; Android fronts it and rotates the phone, throwing the user out of DSH
-                // and the PiP after ten quiet minutes. Release only once DSH is in the background.
+                // and the PiP after ten quiet minutes. Even in the background, moving it to display 0
+                // would front it over whatever the user is doing (2026-12-15 06:00 斗地主), so such
+                // a screen is held until the user explicitly hands it back or stops the session.
                 val foreground = AppVisibility.isForeground
                 for ((id, s) in slots) {
-                    if (idleReleaseDue(now, s.lastUsed, s.holds.get(), foreground)) {
+                    if (idleReleaseDue(now, s.lastUsed, s.holds.get(), foreground, ownsUserTask = s.fromUser.isNotEmpty())) {
                         release(id)
                     } else if (foreground && s.holds.get() == 0) {
                         // Keep the idle clock from expiring while the user is looking at DSH: when
@@ -718,12 +720,15 @@ class AgentScreen @Inject constructor(
         const val SYSTEM_UI = "com.android.systemui"
 
         /**
-         * Idle release is suppressed while DSH is in front; see the idle loop. An idle screen whose
-         * app was moved from the user's main screen would otherwise be handed back to display 0,
-         * where Android brings it to the front.
+         * Idle release is suppressed while DSH is in front, and also for a screen that still holds a
+         * task moved from the user's main screen ([ownsUserTask]): handing that task back to display 0
+         * makes Android bring it to the front (over DSH/PiP while foreground, or over whatever the
+         * user is doing when DSH is backgrounded). Those screens keep their task until the user
+         * explicitly hands it back (present_to_user / stop / release); pending permissions are held
+         * the same way.
          */
-        fun idleReleaseDue(now: Long, lastUsed: Long, holds: Int, appForeground: Boolean): Boolean =
-            !appForeground && holds == 0 && now - lastUsed > IDLE_MS
+        fun idleReleaseDue(now: Long, lastUsed: Long, holds: Int, appForeground: Boolean, ownsUserTask: Boolean = false): Boolean =
+            !appForeground && !ownsUserTask && holds == 0 && now - lastUsed > IDLE_MS
 
         /** The reason for the app (Doctor, diagnostics, logs): the service's own, else the call's exception. */
         fun createFailure(serviceReason: String?, callError: Throwable?): String = when {
