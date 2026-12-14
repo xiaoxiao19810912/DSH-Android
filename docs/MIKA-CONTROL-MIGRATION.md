@@ -9,7 +9,8 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 
 - 分支：`feat/mika-control-migration`（基于 `origin/main` `9dda8b0`），未合并、未推送 `main`。
 - 代码提交：`4183fef`（模型工具/接管）、`bf66333`（申请控制/小窗/无障碍宿主/状态栏）、`80af7cf`、`8bc9172`（文档与收尾）、
-  `08f02bb`（App 进程帧管线 + 状态栏主线程修复 + 无障碍判定修复）、`937edac`（Mika 胶囊 UI / 扇形菜单 / 手指控制 / 卡片）。
+  `08f02bb`（App 进程帧管线 + 状态栏主线程修复 + 无障碍判定修复）、`937edac`（Mika 胶囊 UI / 扇形菜单 / 手指控制 / 卡片）、
+  `4058982`（浮层启动 Activity 的 shell 回退）。
 - 未创建版本 tag、未改 `versionCode/versionName`、未发 release。
 - 经用户明确允许，已于 2026-12-14 卸载正式版 `io.github.jackwener.dsh` 并安装本轮 debug 包（会丢 App 数据）。当前设备上运行的是 debug 包。
 
@@ -59,6 +60,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - **Mika 风格子按钮扇形**：点击球/胶囊（未等待用户时）展开 `FloatingBallArc`，沿停靠边从球心生长：
   状态入口（进行中/刚结束，带任务标题）、问这一屏（截当前主屏）、说话（长按语音入口）、打字（快捷面板）、新对话、隐藏（关闭悬浮球设置并有提示）；
   点击空白或再点外面收起；展开时隐藏球/胶囊/卡片；DSH 自身截图隐藏扇形。
+  - 这些入口会启动 Activity；HyperOS 会以 `Abort background activity starts` 拒绝 PendingIntent 的后台启动，所以先用 Shizuku/ADB shell 的 `am start`（uid 2000），无 shell 时再退回 `ActivityStarts`（`4058982`）。
 - **胶囊卡片** `FloatingBallCard`：
   - 需要你处理时直接打开卡片；其他时候球/胶囊开扇形；扇形状态入口打开卡片；卡片打开时再点球关闭；
   - 卡片按状态显示：接管（Asking：跳过/我来处理；HandedOver：不做了/处理好了/我自己做完了）、审批（拒绝/允许一次/始终允许）、
@@ -96,13 +98,14 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 - 新会话“虚拟屏打开设置并等待 12 秒”：虚拟屏显示设置；`dsh-agent` display 11 存在；`screencap` 用 SurfaceFlinger 虚拟屏 id 截到设置与顶部状态栏（22:44 / 100% / 电池条）；PiP 内也能看到状态栏。
 - 状态栏窗口：`dsh-status-bar-11` 真窗口挂在 display 11，高 143px；`screencap -d 11` 报 Display Id not valid，改用 `dumpsys SurfaceFlinger --display-id` 的虚拟屏 id 后成功。
 - 扇形：单击球后出现 5 个入口（问这一屏、说话、打字、新对话、隐藏），图标+标签沿停靠边排布；点空白收起；球/胶囊在扇形展开时隐藏。
+- 扇形动作（shell 回退后）：问这一屏打开带当前桌面截图的 QuickActivity；说话打开 QuickActivity 并显示“正在听…”；打字打开 QuickActivity；新对话把 DSH MainActivity 拉到前台；隐藏关闭悬浮球设置并弹提示。
 - 手指控制：小窗初始为灰色手指，点一下变蓝、文案“你在操作 · 点击交回”并出现文字/语音/返回控件；再点手指恢复灰色、“智能体操作 · 点击接管”。
 
 尚未逐项真机验证：
 
-- 扇形各入口的实际动作（问这一屏/说话/打字/新对话/隐藏）只验证了展开/收起；状态入口（含标题）未在运行中单独截图验收。
+- 状态入口（含标题）未在运行中单独截图验收。
 - 胶囊卡片（最终版）的审批、接管、权限、运行/结束动作与实时预览未逐项在真机点验；问题卡片在较早调试构建上验证过选项与提交结构。
-- 右停靠扇形、横竖屏/尺寸变化、多指、权限撤销、DSH 自身截图隐藏扇形等矩阵项。
+- 横竖屏/尺寸变化、多指、权限撤销、DSH 自身截图隐藏扇形等矩阵项未验（右停靠扇形已通过截图/点击验证）。
 
 ## 变更文件速查
 

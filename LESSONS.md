@@ -34,6 +34,10 @@
 - 首轮自称迁完“胶囊卡片”，用户真机验收指出四个缺口：悬浮球无 Mika 扇形子按钮、看不到手指形控制、点按不变蓝、虚拟屏状态栏不显示。`937edac` 才补上 `CapsuleBallView`、`FloatingBallArc`、AgentPip 手指开关与状态栏主线程修复；`FloatingBallCard` 也还没有完整覆盖 Mika 自由文本/权限内联等形态。
 - Seen 1× (2026-12-14, 用户真机反馈).
 
+**从悬浮/无障碍浮层启动 Activity 时，PendingIntent 的 background-start 特权在 HyperOS 上仍可能被拒；先走 Shizuku/ADB shell 的 `am start`，无 shell 再退回 PendingIntent，并用真机点击+日志验证。**
+- 用户反馈扇形图标“点击没反应”；`logcat` 显示 `ActivityTaskManager: Abort background activity starts from 10486`，即使 `ActivityStarts` 已使用 `PendingIntent` + `MODE_BACKGROUND_ACTIVITY_START_ALLOWED` 且 `BAL_ALLOW_SAW_PERMISSION`。`4058982` 注入 `DeviceShell`，先 `am start`（uid 2000），无 shell 才退回 `ActivityStarts`；之后问这一屏/说话/打字/新对话/隐藏均在真机验证。
+- Seen 1× (2026-12-14, Xiaomi Android 17 真机).
+
 **修复单处输入/焦点/返回栈控件缺陷时，必核对全仓兄弟控件（如 `Composer` 与共享 `DInput`、WebView 弹窗与主页面）并一次性收敛。**
 - `#90` 修复硬件键盘方向键误切焦点时，`924a1ed` 仅改了 `Composer`，同日又在 `8cc43ef` 把设置/搜索/弹窗共用的 `DInput`（57 处调用点）同步迁至 `TextFieldState`；`#49` 登录页弹窗与网页历史返回栈亦分两轮才收口为单处理器（`333e73b` → `7c094e9`）。
 - Seen 2× (2026-11-03, 2026-11-28).
