@@ -294,6 +294,17 @@ function checkSimple(argv, redirects, ctx, segment, depth) {
   if (cmd === 'am' && a.some(w => /(android\.intent\.action\.(REBOOT|ACTION_REQUEST_SHUTDOWN|REQUEST_SHUTDOWN|MASTER_CLEAR|FACTORY_RESET))|com\.android\.internal\.intent\.action\.REQUEST_SHUTDOWN/.test(w))) {
     return verdict(a.some(w => /MASTER_CLEAR|FACTORY_RESET/.test(w)) ? 'wipe' : 'power', 'sends a reboot/shutdown/factory-reset intent', segment)
   }
+  // Moving app tasks between displays bypasses DSH's virtual-screen ownership (2026-12-15 斗地主:
+  // the model used `adb_shell am start --display 0/18` when app_launch did not do what it expected).
+  // Screen tools are the supported path; block only explicit display/task moves, not plain am usage.
+  if (cmd === 'am') {
+    const sub = a[1] ?? ''
+    const move = (sub === 'start' && a.some(w => w === '--display' || w.startsWith('--display=')))
+      || (sub === 'display' && /^(move|move-stack|move-task|resize)/.test(a[2] ?? ''))
+      || (sub === 'task' && /^(move|move-task|resize|resize-task|focus)/.test(a[2] ?? ''))
+      || (sub === 'stack' && /^(move|move-task|resize)/.test(a[2] ?? ''))
+    if (move) return verdict('display-move', 'starts or moves an app task on another display, bypassing DSH screen ownership (use app_launch, take_user_app or present_to_user)', segment)
+  }
   if (cmd === 'wipe') return verdict('wipe', 'wipe erases device data', segment)
   if (cmd === 'recovery' && a.some(w => /wipe/.test(w))) return verdict('wipe', 'recovery wipe erases device data', segment)
   if ((cmd === 'settings' && a[1] === 'delete') || (cmd === 'cmd' && a[1] === 'settings' && a[2] === 'delete')) return verdict('settings-delete', 'deletes a system setting', segment)
