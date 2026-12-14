@@ -123,6 +123,7 @@ private fun ConversationPane(vm: HomeViewModel, onMenu: () -> Unit, onSettings: 
     val prefill by vm.prefill.collectAsStateWithLifecycle()
     val lineage by vm.lineage.collectAsStateWithLifecycle()
     val listenReq by vm.listenRequest.collectAsStateWithLifecycle()
+    val listenTarget by vm.listenTarget.collectAsStateWithLifecycle()
     val focusReq by vm.focusRequest.collectAsStateWithLifecycle()
     val composer = rememberComposerState(live.sessionId)
     LaunchedEffect(focusReq) { if (focusReq > 0) composer.focusRequest++ }
@@ -172,7 +173,7 @@ private fun ConversationPane(vm: HomeViewModel, onMenu: () -> Unit, onSettings: 
             AnimatedContent(Triple(view, empty, live.sessionId), transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "pane") { (v, isEmpty, sid) ->
                 when {
                     v == SessionView.Trajectory -> TrajectoryView(vm)
-                    isEmpty -> EmptyHero(vm, composer, settings, live, conv, onAutomation, onSettings, listenReq)
+                    isEmpty -> EmptyHero(vm, composer, settings, live, conv, onAutomation, onSettings, listenReq, listenTarget)
                     // One list state per session, so positions never leak across sessions.
                     else -> streams.SaveableStateProvider("chat/$sid") {
                         // Freeze outgoing pane's snapshot during crossfade so switching sessions never overwrites its saved scroll state (#76).
@@ -187,7 +188,7 @@ private fun ConversationPane(vm: HomeViewModel, onMenu: () -> Unit, onSettings: 
             }
             if (view == SessionView.Chat) agentDisplay?.let { AgentPip(vm, it, screenControl, Modifier.fillMaxSize()) }
         }
-        if (!empty && view == SessionView.Chat) BottomDock(vm, composer, settings, live, conv, onAutomation, onSettings, listenReq)
+        if (!empty && view == SessionView.Chat) BottomDock(vm, composer, settings, live, conv, onAutomation, onSettings, listenReq, listenTarget)
         else if (view == SessionView.Trajectory) {
             // Trajectory has no composer: keep the run stoppable from here.
             if (live.running) Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(8.dp), contentAlignment = Alignment.Center) {
@@ -201,7 +202,7 @@ private fun ConversationPane(vm: HomeViewModel, onMenu: () -> Unit, onSettings: 
 
 /** dsh EmptyHero: centered whale + 探索未至之境 + 预览版 pill, composer below. No suggestion chips. */
 @Composable
-private fun EmptyHero(vm: HomeViewModel, composer: ComposerState, settings: Settings, live: SessionLive, conv: Conversation, onAutomation: () -> Unit, onSettings: (String?) -> Unit, listenRequest: Int = 0) {
+private fun EmptyHero(vm: HomeViewModel, composer: ComposerState, settings: Settings, live: SessionLive, conv: Conversation, onAutomation: () -> Unit, onSettings: (String?) -> Unit, listenRequest: Int = 0, listenTarget: String? = null) {
     val c = Dsh.colors
     Column(Modifier.fillMaxSize().imePadding().navigationBarsPadding().padding(horizontal = 8.dp).padding(bottom = 32.dp),
         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -217,18 +218,18 @@ private fun EmptyHero(vm: HomeViewModel, composer: ComposerState, settings: Sett
             Text(stringResource(R.string.remote_hero, h.name), Modifier.padding(top = 8.dp), style = DshType.xs13, color = c.labelTertiary)
         }
         Spacer(Modifier.height(28.dp))
-        ComposerSlot(vm, composer, settings, live, conv, hero = true, onAutomation = onAutomation, onManageModes = { onSettings("Modes") }, listenRequest = listenRequest)
+        ComposerSlot(vm, composer, settings, live, conv, hero = true, onAutomation = onAutomation, onManageModes = { onSettings("Modes") }, listenRequest = listenRequest, listenTarget = listenTarget)
     }
 }
 
 /** Bottom dock: [todo dock | queue dock] above the composer slot (approval ▸ permission ▸ question ▸ composer). */
 @Composable
-private fun BottomDock(vm: HomeViewModel, composer: ComposerState, settings: Settings, live: SessionLive, conv: Conversation, onAutomation: () -> Unit, onSettings: (String?) -> Unit, listenRequest: Int = 0) {
+private fun BottomDock(vm: HomeViewModel, composer: ComposerState, settings: Settings, live: SessionLive, conv: Conversation, onAutomation: () -> Unit, onSettings: (String?) -> Unit, listenRequest: Int = 0, listenTarget: String? = null) {
     Column(Modifier.fillMaxWidth().imePadding().navigationBarsPadding().padding(bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (live.running) TodoDock(conv.todos, writtenThisTurn = conv.turns.lastOrNull()?.let { it.status == io.github.jackwener.dsh.core.session.TurnStatus.Running && it.todos != null } == true)
         QueueDock(live.queue, onEdit = { q -> vm.removeQueued(q.id); composer.text = q.text }, onDelete = { vm.removeQueued(it.id) }, onSendNow = { vm.sendQueuedNow(it.id) })
         Box(Modifier.padding(horizontal = 8.dp)) { ComposerSlot(vm, composer, settings, live, conv, hero = false, onAutomation = onAutomation, onManageModes = { onSettings("Modes") },
-            onPrices = { onSettings("Model") }, listenRequest = listenRequest) }
+            onPrices = { onSettings("Model") }, listenRequest = listenRequest, listenTarget = listenTarget) }
     }
 }
 
@@ -239,6 +240,8 @@ fun ComposerSlot(vm: ConversationController, composer: ComposerState, settings: 
                  prepare: (String) -> String = { it }, onManageModes: (() -> Unit)? = null,
                  /** Bumped by a voice summon (assistant gesture, ball long-press): start listening. */
                  listenRequest: Int = 0,
+                 /** Session the voice summon is for; null = any (QuickActivity's own single composer). */
+                 listenTarget: String? = null,
                  /** 用量 → 设置价格 (#91): opens 设置 → 模型服务; null = not offered. */
                  onPrices: (() -> Unit)? = null) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -294,14 +297,16 @@ fun ComposerSlot(vm: ConversationController, composer: ComposerState, settings: 
     val cardShown = live.takeover != null || live.permission != null || live.approval != null || live.question != null
     // A summon can land just before the panel switches to its recent session (a new composer, so a new
     // VoiceInput): a request taken in the last moment is replayed on the new one.
-    // Keyed by session: a Talk request may be consumed by the outgoing composer just before
-    // newSession() swaps in a fresh one; the new composer must still see it.
+    // Only the session the request names may consume it. The outgoing composer never starts a
+    // request meant for the fresh one (no double start / recognizer busy), and a leftover request
+    // from an older session never auto-listens when Ask or 新对话 opens another session.
     var handled by remember(live.sessionId) { mutableIntStateOf(0) }
     var handledAt by remember(live.sessionId) { mutableLongStateOf(0L) }
-    LaunchedEffect(listenRequest, voice) {
+    val listensForThisSession = listenTarget == null || listenTarget == live.sessionId
+    LaunchedEffect(listenRequest, voice, live.sessionId, listenTarget) {
         val now = android.os.SystemClock.uptimeMillis()
         val replay = listenRequest == handled && listenRequest > 0 && now - handledAt < 1500
-        if ((listenRequest > handled || replay) && !cardShown) { if (!replay) handledAt = now; handled = listenRequest; voice.start() }
+        if (listensForThisSession && (listenRequest > handled || replay) && !cardShown) { if (!replay) handledAt = now; handled = listenRequest; voice.start() }
     }
     // Queued messages the run never sent (stopped / failed) come back into the composer.
     LaunchedEffect(live.sessionId, live.restoredDraft) {

@@ -30,6 +30,11 @@
     <string name="agent_pip_back">Back</string>
     <string name="agent_pip_collapse">Collapse</string>
     <string name="agent_pip_expand">Expand</string>
+    <string name="agent_pip_resize_expand">Enlarge virtual screen; long press to reset size</string>
+    <string name="agent_pip_resize_restore">Restore previous virtual screen size; long press to reset size</string>
+    <string name="agent_pip_resize_handle">Drag to resize the virtual screen; long press to reset size</string>
+    <string name="agent_pip_resize_reset">Reset to default size</string>
+    <string name="agent_pip_resize_reset_done">Default size restored</string>
     <string name="agent_pip_no_focus">Tap an input field in the screen first</string>
     <string name="agent_pip_type_failed">Could not type</string>
     <string name="agent_pip_take_control_first">Take control first</string>

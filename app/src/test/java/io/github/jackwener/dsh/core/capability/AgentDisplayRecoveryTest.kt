@@ -4,6 +4,7 @@ import android.view.Display
 import io.github.jackwener.dsh.core.capability.AgentScreen.Companion.carryOver
 import io.github.jackwener.dsh.core.capability.AgentScreen.Companion.degradedFromPrefs
 import io.github.jackwener.dsh.core.capability.AgentScreen.Companion.displayOff
+import io.github.jackwener.dsh.core.capability.AgentScreen.Companion.idleReleaseDue
 import io.github.jackwener.dsh.core.capability.AgentScreen.Companion.offMessage
 import io.github.jackwener.dsh.core.capability.AgentScreen.Companion.recoveredNote
 import io.github.jackwener.dsh.core.capability.AgentScreen.Companion.shouldRecreate
@@ -14,6 +15,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentDisplayRecoveryTest {
+    @Test fun idleReleaseWaitsUntilDshIsInTheBackground() {
+        val now = 20 * 60_000L
+        val old = 5 * 60_000L
+        // A held screen (Manual control / a takeover card) is never idle-released.
+        assertFalse(idleReleaseDue(now, old, holds = 1, appForeground = false))
+        // A recent screen is not due yet.
+        assertFalse(idleReleaseDue(now, now - AgentScreen.IDLE_MS + 1, holds = 0, appForeground = false))
+        // Ten quiet minutes in the background: release.
+        assertTrue(idleReleaseDue(now, old, holds = 0, appForeground = false))
+        // DSH in front: defer even an old, unheld screen. Releasing a fromUser app would bring it
+        // to the front on display 0 (the "virtual screen jumps to full screen after 10 min" bug).
+        assertFalse(idleReleaseDue(now, old, holds = 0, appForeground = true))
+    }
+
     @Test fun offStates() {
         assertTrue(displayOff(Display.STATE_OFF))
         assertTrue(displayOff(Display.STATE_DOZE))

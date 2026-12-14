@@ -254,12 +254,22 @@ class HomeViewModel @Inject constructor(
     val hosts: StateFlow<List<RemoteHost>> = remoteHosts.hosts.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val remoteStates: StateFlow<Map<String, RemoteState>> = remotes.states
 
-    /** One-shot requests from MainActivity (floating shortcut "talk" / "type") consumed by HomeScreen. */
+    /**
+     * One-shot requests from MainActivity (floating shortcut "talk" / "type") consumed by HomeScreen.
+     * A voice request is addressed to one session: otherwise a request left over from the previous
+     * session would start the recognizer when Ask/New chat opens a fresh one, and old plus new
+     * composers could both start it (the "语音识别正忙" race).
+     */
     private val _listenRequest = MutableStateFlow(0)
     val listenRequest: StateFlow<Int> = _listenRequest
+    private val _listenTarget = MutableStateFlow<String?>(null)
+    val listenTarget: StateFlow<String?> = _listenTarget
     private val _focusRequest = MutableStateFlow(0)
     val focusRequest: StateFlow<Int> = _focusRequest
-    fun requestListen() { _listenRequest.value++ }
+    fun requestListen(sessionId: String = id) {
+        _listenTarget.value = sessionId
+        _listenRequest.value++
+    }
     fun requestComposerFocus() { _focusRequest.value++ }
 
     init {

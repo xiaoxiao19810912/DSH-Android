@@ -198,17 +198,18 @@ class MainActivity : ComponentActivity() {
             if (!routed && !hasCredentials) nav.startOnboarding()
             routed = true; navReady = true
         }
-        LaunchedEffect(pendingSession) {
-            // Never a plugin's background session (#43; e.g. an old notification of one): home stays as it is.
-            pendingSession?.let { id -> if (!sessions.isForeign(id)) home.open(id); nav.toHome(); pendingSession = null }
-        }
-        LaunchedEffect(pendingNew) {
-            if (pendingNew) { home.newSession(null); nav.toHome(); pendingNew = false }
-        }
-        // Composer mode goes after new/open: the HomeScreen composer for the destination session must exist.
-        LaunchedEffect(pendingComposer) {
+        // Open/new the destination conversation first, then apply the one-shot composer mode to
+        // that session. Keeping these in one effect avoids a race where "Talk" asks the outgoing
+        // composer to listen, and lets the voice request name the new session explicitly.
+        LaunchedEffect(pendingSession, pendingNew, pendingComposer) {
+            if (pendingNew) {
+                home.newSession(null); nav.toHome(); pendingNew = false
+            } else {
+                // Never a plugin's background session (#43; e.g. an old notification of one): home stays as it is.
+                pendingSession?.let { id -> if (!sessions.isForeign(id)) home.open(id); nav.toHome(); pendingSession = null }
+            }
             when (pendingComposer) {
-                COMPOSER_VOICE -> home.requestListen()
+                COMPOSER_VOICE -> home.requestListen(home.id)
                 COMPOSER_TYPE -> home.requestComposerFocus()
             }
             pendingComposer = null

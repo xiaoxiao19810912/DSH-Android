@@ -31,6 +31,11 @@
     <string name="agent_pip_back">Назад</string>
     <string name="agent_pip_collapse">Свернуть</string>
     <string name="agent_pip_expand">Развернуть</string>
+    <string name="agent_pip_resize_expand">Увеличить виртуальный экран; долгое нажатие — сбросить размер</string>
+    <string name="agent_pip_resize_restore">Восстановить прежний размер виртуального экрана; долгое нажатие — сбросить размер</string>
+    <string name="agent_pip_resize_handle">Потяните, чтобы изменить размер виртуального экрана; долгое нажатие — сбросить размер</string>
+    <string name="agent_pip_resize_reset">Сбросить размер по умолчанию</string>
+    <string name="agent_pip_resize_reset_done">Размер по умолчанию восстановлен</string>
     <string name="agent_pip_no_focus">Сначала коснитесь поля ввода на экране</string>
     <string name="agent_pip_type_failed">Не удалось ввести</string>
     <string name="agent_pip_take_control_first">Сначала возьмите управление</string>

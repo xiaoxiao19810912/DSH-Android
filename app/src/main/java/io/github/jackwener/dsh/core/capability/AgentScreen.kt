@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.Display
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.jackwener.dsh.core.data.SettingsRepository
+import io.github.jackwener.dsh.core.platform.AppVisibility
 import io.github.jackwener.dsh.core.platform.DisplayTiers
 import io.github.jackwener.dsh.core.platform.ShizukuShell
 import io.github.jackwener.dsh.core.screen.AgentDisplay
@@ -134,7 +135,21 @@ class AgentScreen @Inject constructor(
             while (true) {
                 delay(TICK_MS)
                 val now = SystemClock.elapsedRealtime()
-                slots.entries.filter { now - it.value.lastUsed > IDLE_MS && it.value.holds.get() == 0 }.forEach { release(it.key) }
+                // Never idle-release while DSH is on screen. Releasing a screen that still holds a
+                // user's app (fromUser, e.g. the floating ball's 问这一屏) moves that task back to
+                // display 0; Android fronts it and rotates the phone, throwing the user out of DSH
+                // and the PiP after ten quiet minutes. Release only once DSH is in the background.
+                val foreground = AppVisibility.isForeground
+                for ((id, s) in slots) {
+                    if (idleReleaseDue(now, s.lastUsed, s.holds.get(), foreground)) {
+                        release(id)
+                    } else if (foreground && s.holds.get() == 0) {
+                        // Keep the idle clock from expiring while the user is looking at DSH: when
+                        // they switch away, the screen gets the full grace period, not an immediate
+                        // hand-back that would pop the app to the front of whatever they opened.
+                        s.lastUsed = now
+                    }
+                }
                 unmuteOnMain()
             }
         }
@@ -690,6 +705,14 @@ class AgentScreen @Inject constructor(
         const val DEGRADED = "degraded"
         const val SPILL_WINDOW_MS = 3_000L
         const val SYSTEM_UI = "com.android.systemui"
+
+        /**
+         * Idle release is suppressed while DSH is in front; see the idle loop. An idle screen whose
+         * app was moved from the user's main screen would otherwise be handed back to display 0,
+         * where Android brings it to the front.
+         */
+        fun idleReleaseDue(now: Long, lastUsed: Long, holds: Int, appForeground: Boolean): Boolean =
+            !appForeground && holds == 0 && now - lastUsed > IDLE_MS
 
         /** The reason for the app (Doctor, diagnostics, logs): the service's own, else the call's exception. */
         fun createFailure(serviceReason: String?, callError: Throwable?): String = when {

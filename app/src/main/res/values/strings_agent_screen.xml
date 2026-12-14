@@ -30,6 +30,11 @@
     <string name="agent_pip_back">返回</string>
     <string name="agent_pip_collapse">收起</string>
     <string name="agent_pip_expand">展开</string>
+    <string name="agent_pip_resize_expand">放大虚拟屏，长按恢复默认大小</string>
+    <string name="agent_pip_resize_restore">恢复之前的虚拟屏大小，长按恢复默认大小</string>
+    <string name="agent_pip_resize_handle">拖动调整虚拟屏大小，长按恢复默认大小</string>
+    <string name="agent_pip_resize_reset">恢复默认大小</string>
+    <string name="agent_pip_resize_reset_done">已恢复默认大小</string>
     <string name="agent_pip_no_focus">先在虚拟屏点一下输入框</string>
     <string name="agent_pip_type_failed">输入失败</string>
     <string name="agent_pip_take_control_first">先申请虚拟屏控制权</string>
