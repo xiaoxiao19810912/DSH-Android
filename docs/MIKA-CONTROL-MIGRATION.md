@@ -7,7 +7,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 ## 当前状态
 
 - 分支：`feat/mika-control-migration`（基于 `origin/main` `9dda8b0`）。
-- 代码提交：`4183fef`（模型工具/接管）、`bf66333`（申请控制/小窗/无障碍宿主/状态栏）。
+- 代码提交：`4183fef`（模型工具/接管）、`bf66333`（申请控制/小窗/无障碍宿主/状态栏）、`80af7cf`（文档与收尾）。
 - 未创建版本 tag、未改 `versionCode/versionName`、未发 release。
 - 未卸载用户设备上的正式版 App（release 签名，无法覆盖安装 debug 包）。
 
@@ -70,6 +70,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
 /tmp/gradle-9.8.2/bin/gradle -I <exclude-RemoteRuntimeTest>.gradle :app:testDebugUnitTest -Pdsh.fetchShizuku=false
 node --test js/test/prompt.test.mjs js/test/experience.test.mjs
 /tmp/gradle-9.8.2/bin/gradle :app:assembleDebug -Pdsh.fetchShizuku=false
+# 116 MB；确认 APK 内有 assets/engine.zip、lib/arm64-v8a/libnode.so、assets/shizuku/shizuku.apk
 ```
 
 本次新增/更新的测试：
