@@ -439,7 +439,13 @@ class ScreenTools @Inject constructor(
         },
         object : ScreenTool("screen_capture", Risk.read, true,
             "Screenshot of the screen as an image. Use only when screen_read is not enough (images, canvas, games). " +
-                "The image is downscaled; the caption gives the factor to convert image pixels to the screen pixels that screen_tap/screen_swipe take.", {}) {
+                "The image is downscaled; the caption gives the factor to convert image pixels to the screen pixels that screen_tap/screen_swipe take. " +
+                "Optional x/y/width/height crop to a region (e.g. a game board) to save tokens; taps then use x + image*scale.", {
+                number("x", "Crop left in screen pixels (optional; default 0)")
+                number("y", "Crop top in screen pixels (optional; default 0)")
+                number("width", "Crop width in screen pixels (optional; default to the right edge)")
+                number("height", "Crop height in screen pixels (optional; default to the bottom edge)")
+            }) {
             override suspend fun run(args: JsonObject, call: CallContext, t: ScreenTarget): ToolResult {
                 val d = t.displayId
                 val bmp = if (t.agent) {
@@ -453,7 +459,11 @@ class ScreenTools @Inject constructor(
                     if (Build.VERSION.SDK_INT < 34 && interactive && isBlank(b)) return protectedScreen(call, t, name)
                     b
                 }
-                val img = Images.encode(bmp)
+                val crop = captureCrop(bmp.width, bmp.height, args.int("x"), args.int("y"), args.int("width"), args.int("height"))
+                val source = if (crop != null && (crop.x != 0 || crop.y != 0 || crop.width != bmp.width || crop.height != bmp.height)) {
+                    Bitmap.createBitmap(bmp, crop.x, crop.y, crop.width, crop.height)
+                } else bmp
+                val img = Images.encode(source)
                 // Cap screenshots per turn and do not resend an identical image: game/visual loops
                 // otherwise burn the turn timer and context (2026-12-15 斗地主: 14 captures + OCR).
                 val turnKey = runCatching {
@@ -468,10 +478,16 @@ class ScreenTools @Inject constructor(
                             "finish the turn and continue in a new message if you still need a fresh screenshot."
                     })
                 }
-                val k = bmp.width.toFloat() / img.width
-                val caption = (if (img.width == bmp.width) "image ${img.width}x${img.height} = screen pixels"
-                    else "image ${img.width}x${img.height} = screen ${bmp.width}x${bmp.height} scaled ${"%.3f".format(1 / k)}. " +
-                        "screen_tap/screen_swipe take SCREEN pixels: multiply image coordinates by ${"%.3f".format(k)}.") + " (${where(t)})"
+                val k = source.width.toFloat() / img.width
+                val caption = when {
+                    crop != null && (crop.x != 0 || crop.y != 0 || crop.width != bmp.width || crop.height != bmp.height) ->
+                        "image ${img.width}x${img.height} = screen ${bmp.width}x${bmp.height} cropped to x=${crop.x}, y=${crop.y}, ${crop.width}x${crop.height}, " +
+                            "scaled ${"%.3f".format(1 / k)}. screen_tap/screen_swipe take SCREEN pixels: imageX * ${"%.3f".format(k)} + ${crop.x}, " +
+                            "imageY * ${"%.3f".format(k)} + ${crop.y}."
+                    img.width == bmp.width -> "image ${img.width}x${img.height} = screen pixels"
+                    else -> "image ${img.width}x${img.height} = screen ${bmp.width}x${bmp.height} scaled ${"%.3f".format(1 / k)}. " +
+                        "screen_tap/screen_swipe take SCREEN pixels: multiply image coordinates by ${"%.3f".format(k)}."
+                } + " (${where(t)})"
                 return ToolResult.image(Images.MIME, Base64.encodeToString(img.bytes, Base64.NO_WRAP), caption)
             }
         },

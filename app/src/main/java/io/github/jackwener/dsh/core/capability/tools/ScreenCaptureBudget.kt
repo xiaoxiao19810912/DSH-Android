@@ -36,3 +36,21 @@ internal class ScreenCaptureBudget(private val maxPerTurn: Int = 3) {
 /** SHA-256 of the encoded image, used only to recognise an identical repeated capture. */
 internal fun captureHash(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+/** A screen-pixel crop for screen_capture; null means the whole screen. */
+internal data class CaptureCrop(val x: Int, val y: Int, val width: Int, val height: Int)
+
+/**
+ * Resolves optional x/y/width/height for screen_capture, clamping to the screen. Any omitted size
+ * runs to the screen edge; omitted x/y start at 0. Null = no crop. Keeps game-board captures small
+ * (2026-12-15 斗地主: full-screen images were mostly empty margins).
+ */
+internal fun captureCrop(screenWidth: Int, screenHeight: Int, x: Int?, y: Int?, width: Int?, height: Int?): CaptureCrop? {
+    if (x == null && y == null && width == null && height == null) return null
+    if (screenWidth <= 0 || screenHeight <= 0) return null
+    val cx = (x ?: 0).coerceIn(0, screenWidth - 1)
+    val cy = (y ?: 0).coerceIn(0, screenHeight - 1)
+    val cw = (width ?: (screenWidth - cx)).coerceIn(1, screenWidth - cx)
+    val ch = (height ?: (screenHeight - cy)).coerceIn(1, screenHeight - cy)
+    return CaptureCrop(cx, cy, cw, ch)
+}
