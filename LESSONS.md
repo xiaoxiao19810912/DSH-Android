@@ -42,8 +42,8 @@
 - 旧自绘条只有时间+电量、深底白字，用户反馈颜色不一致；`dsh-status-bar` 的 `mAttrs alpha=0.8` / `mShownAlpha=0.8` 是发灰根因。`5b377f4` 改为 `rawScreenshot`→中位亮度 mask→`topLuma` 深浅 tint；`Settings` 首页截图与真屏时间/5G/Wi-Fi/电池一致；Mi 账号页无 insets 的返回/扫描按钮仍会靠近状态栏。详见 `docs/MIKA-CONTROL-MIGRATION.md` 与 `验收截图-2026-12-15/`。
 - Seen 1× (2026-12-15, 真机 23:08–23:11 + 仿真机 PiP).
 
-**虚拟屏空闲释放/交还不能在用户看着 DSH/PiP 时发生：`fromUser`（问这一屏搬入）任务会被 `release` 搬回主屏并置前、强制横屏；必须在 DSH 前台跳过 idle 释放并刷新计时，后台交还仍要另做“不置前/确认/保留”策略。**
-- 2026-12-15 斗地主：05:50:05 停任务，06:00:05.5 7f15 空闲释放先 `moveRootTaskToDisplay(15430,0)`→`moveTaskToFront` 再 release display 19，游戏全屏横屏弹出；42c 的 display 18 因无 `fromUser` 同时释放不弹。`99caaa3` 加 `idleReleaseDue(... appForeground)` 并在前台刷新 `lastUsed`；后台残留记录在 `分析-斗地主任务-2026-12-15/分析报告.md` §3.2/§6.1。
+**虚拟屏空闲释放/交还不能在用户看着 DSH/PiP 时发生：`fromUser`（问这一屏搬入）任务会被 `release` 搬回主屏并置前、强制横屏；必须 DSH 前台跳过并刷新计时，且后台也不要对 `fromUser` 屏幕做 idle 释放（否则会盖在用户当前 App 上）。`633e4a4` 用 `ownsUserTask` 直接保留这类屏幕到显式交还；代价是长期占一块虚拟屏。**
+- 2026-12-15 斗地主：05:50:05 停任务，06:00:05.5 7f15 空闲释放先 `moveRootTaskToDisplay(15430,0)`→`moveTaskToFront` 再 release display 19，游戏全屏横屏弹出；42c 的 display 18 因无 `fromUser` 同时释放不弹。`99caaa3` 加 `idleReleaseDue(... appForeground)` 并在前台刷新 `lastUsed`；`633e4a4` 再加 `ownsUserTask`，后台也不自动交还 `fromUser` 屏幕（单测 + `IdleHold` 包启动；真机 10 分钟未复跑）。
 - Seen 1× (2026-12-15, 真机 06:00 + 单测).
 
 **主界面/小窗的一次性语音、焦点请求必须带目标会话（或等价请求 ID）并在同一顺序 effect 里先新建/打开会话再触发；不能只靠 `handled` 按 session 重置，否则旧请求会让新会话自动听写、旧新 Composer 双启动报“语音识别正忙”。**

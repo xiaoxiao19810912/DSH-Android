@@ -73,6 +73,7 @@ Shizuku 用户服务（shell uid，可选）：ShellUserService
 App 还能驱动电脑或服务器上安装的 dsh（≥ 0.2.2）：用 SSH（Apache MINA SSHD）在那台机器上执行 `dsh --profile sdk`，把 exec 通道的 stdin/stdout 交给同一个 `JsonRpcPeer`，走同样的 SDK 协议。这不是另一套界面：对话、轨迹、审批、提问卡片、会话列表都复用，只是换了一个运行时。细节见契约 §5。
 
 - **两个运行时，一个接口**：`core/engine/SdkEngine` 由 `EngineManager`（手机上的 `:engine`）和 `RemoteEngine`（每个远程主机一个）实现。每个会话属于其中一个（`sessions.hostId`，null 为本机），`SessionStore` 按它路由 prompt、通知、停止和断线恢复；一个运行时出事只影响它自己的会话。本机引擎的行为没有变化。
+- **虚拟屏 idle 回收**：`AgentScreen` 每 10 分钟检查：DSH 前台跳过并刷新计时；DSH 后台时不回收仍持有 `fromUser`（问这一屏搬入）任务的屏幕（否则搬回 display 0 会置前/旋转，2026-12-15 06:00 事故）；显式 `present_to_user`/停止才交还。
 - **工作区**：侧栏顶部和 设置 → 远程主机 可以在「本机」和各台主机之间切换；会话列表只显示当前工作区的会话，新会话在当前工作区运行。悬浮球 / 快捷面板、自动化始终在本机运行。远程会话顶栏显示「远程 · 主机名」和连接状态，可断开。
 - **远程能做什么**：电脑上的 dsh 原样运行（它自己的工具、技能、MCP、模型配置）。手机侧的东西不存在：设备工具和能力桥、会话模式、`android/session/*` 扩展、插话（远程运行中发的消息排队）、文件附件（图片随消息发送）、按手机断网等待、编辑 / 重试 / 分叉（需要 `android/session/fork`）、工作目录选择（选的是手机上的文件夹）。推理内容翻译仍走本机引擎，远程会话也能用。权限模式只在 App 侧生效（`approval/request` 按会话的模式回答）。模型是主机设置里的 provider / model（默认 deepseek-official），可选把手机上的 DeepSeek API key 经 SSH 通道交给它。
 - **连接**：首次 发送 / 测试连接 时连接；主机密钥首次使用即信任（TOFU，显示 SHA-256 指纹，需要在 测试连接 里确认），变化时拒绝连接并醒目警告；15 秒一次 keepalive；连接期间 `RemoteService`（前台服务）让 `:main` 留在前台；10 分钟没有运行就断开。断线（keepalive 超时、电脑断开、手机默认网络切换）按引擎丢失处理：重连后 `session/resume`，被打断的会话自动续一次。启动脚本会结束同一主机条目留下的旧 dsh 进程，新进程才能接管会话。
