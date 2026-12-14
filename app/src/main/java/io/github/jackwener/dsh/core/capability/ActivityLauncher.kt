@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.provider.Settings
+import android.view.Display
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.jackwener.dsh.core.platform.AppVisibility
 import io.github.jackwener.dsh.core.platform.DeviceShell
@@ -74,9 +75,17 @@ class ActivityLauncher @Inject constructor(
     private fun shellQuote(s: String) = "'" + s.replace("'", "'\\''") + "'"
 
     private suspend fun confirm(expect: String?): String {
-        if (expect == null || DshAccessibilityService.instance == null) return ""
-        repeat(10) { if (DshAccessibilityService.foregroundPackage.value == expect) return ""; kotlinx.coroutines.delay(250) }
-        return " — but $expect is not in front yet (it may still be loading, or Android blocked it); check with screen_read"
+        val svc = DshAccessibilityService.instance ?: return ""
+        if (expect == null) return ""
+        repeat(10) {
+            // Check the user's display specifically. foregroundPackage is global and may name the
+            // app on an agent screen, which made a still-on-virtual launch look like "not in front"
+            // or, worse, a main-screen launch look successful while the app stayed on the agent screen.
+            val onMain = svc.packageOn(Display.DEFAULT_DISPLAY) ?: DshAccessibilityService.foregroundPackage.value
+            if (onMain == expect) return ""
+            kotlinx.coroutines.delay(250)
+        }
+        return " — but $expect is not in front on the user's screen yet (it may still be loading, or Android blocked it); check with screen_read"
     }
 
     private suspend fun confirmOn(displayId: Int, expect: String?): String {
@@ -108,7 +117,26 @@ class ActivityLauncher @Inject constructor(
                     "Wait and try again later, ask the user, or pass screen: \"main\" to work on their screen.")
             launchResult("$verb${name?.let { " $it" } ?: ""} on the agent screen (the user's screen is not affected): ", intent, t.displayId, expect)
                 .also { if (it.ok && mute) agent.mute(call.sessionId, expect) }
-        } else launchResult("$verb${name?.let { " $it" } ?: ""} on the user's screen: ", intent, expect = expect)
+        } else {
+            // Starting an app "on main" when its task already lives on an agent screen does NOT move
+            // it: Android resumes that existing task on the virtual display. The old code still said
+            // "Launched on the user's screen — not in front yet", and the model then bypassed DSH via
+            // adb_shell `am start --display 0` (the 2026-12-15 斗地主 first-fullscreen incident).
+            // Refuse with the real location and the supported hand-back path instead of lying.
+            if (expect != null) {
+                val displays = agent.displays.value
+                val onAgent = agentTaskOn(expect, agent.tasks(), displays.values.toSet())
+                if (onAgent != null) {
+                    val own = onAgent.displayId == displays[call.sessionId.substringBefore('/')]
+                    return ToolResult.error("app_on_agent_screen",
+                        "$name ($expect) is already open on ${if (own) "this conversation's" else "another conversation's"} virtual screen; " +
+                            "launching it on the user's screen was refused because Android would only bring that virtual-screen task forward. " +
+                            "Use present_to_user if the user wants it on their screen (ask first), or keep working with screen: \"agent\". " +
+                            "Do not move tasks yourself with adb_shell/am start --display, am display, or am task — that bypasses DSH's task ownership.")
+                }
+            }
+            launchResult("$verb${name?.let { " $it" } ?: ""} on the user's screen: ", intent, expect = expect)
+        }
         val known = expect?.takeIf { result.ok }?.let { knowledge.firstVisitNotice(call.sessionId, it) }
         return (t.note?.let { result.prependText(it) } ?: result).let { r -> known?.let { r.appendText(it) } ?: r }
     }
@@ -124,3 +152,11 @@ class ActivityLauncher @Inject constructor(
     /** Whether any app handles [intent] (the chooser/resolver counts: several apps do). */
     fun handles(intent: Intent): Boolean = runCatching { pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY) != null }.getOrDefault(false)
 }
+
+/**
+ * An ordinary task for [pkg] that currently lives on one of DSH's agent displays. Used to refuse a
+ * misleading "launch on the user's screen" before Android simply resumes the virtual-screen task.
+ * Pure so the decision can be unit-tested without a phone.
+ */
+internal fun agentTaskOn(pkg: String, rows: List<TaskRow>, agentDisplays: Set<Int>): TaskRow? =
+    rows.firstOrNull { it.displayId in agentDisplays && it.packageName == pkg && it.standard && !TaskRow.isChooser(it) }

@@ -218,8 +218,12 @@ export function screenSection(descriptors = []) {
   const handoff = descriptors.some(d => d.name === 'take_user_app') && descriptors.some(d => d.name === 'present_to_user')
     ? '- To work on the app the user is looking at, call take_user_app: it moves the same window onto your screen on the page they had open instead of opening a copy. When done, ask whether to put it back on their screen; if yes, call present_to_user. If Android refuses the move, the app is opened fresh and the result says the page may not be preserved.\n'
     : ''
+  const moveGuard = handoff
+    ? '- screen: "main" does not move an app that is already on a virtual screen. If a launch returns app_on_agent_screen, use present_to_user only if the user wants it on their screen, or keep working on screen: "agent". Never move tasks between displays yourself with adb_shell/am start --display, am display, or am task.\n'
+    : '- screen: "main" does not move an app that is already on a virtual screen. If a launch returns app_on_agent_screen, keep working on screen: "agent" or ask the user to hand it over. Never move tasks between displays yourself with adb_shell/am start --display, am display, or am task.\n'
   return `Operating apps on screen:
 - ${where} Pass screen: "main" only to see or act on what the user is looking at ("how do I reply to this?"). Without Shizuku everything happens on the user's screen; the result says so.
+${moveGuard}- Timed apps (games, quizzes, countdowns): act within the timer. Use the OCR/state already returned by screen_read and action results; use at most one screen_capture per turn unless the image is essential, and never run image-analysis scripts while a countdown is running. If the app shows 托管/auto-play, cancel it promptly or tell the user.
 - Login, captcha, payment, a page that blocks screenshots, or a choice only the user can make: call hand_to_user(reason, kind) instead of guessing or typing credentials, then read the screen again when it returns.
 - Every action reports its effect. "Effect: nothing changed on screen." means the action did nothing: pick another element or approach, do not repeat it. If the app says you are going too fast or hit a limit, stop and tell the user. "Effect: switched to <app>" means another app came to the front.
 - A loop-guard warning in a result means you are repeating yourself without progress: change approach, or stop and report what blocks you. A refused call means stop and report.

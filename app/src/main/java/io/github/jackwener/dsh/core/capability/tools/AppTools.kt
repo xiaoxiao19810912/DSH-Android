@@ -84,7 +84,8 @@ class AppTools @Inject constructor(
         },
         object : Tool("app_launch", ToolGroup.Apps, Risk.write, true,
             "Open an app by package name (optionally a specific exported activity). With Shizuku it opens on your own background screen, " +
-                "so the user keeps using their phone; the screen_* tools then act there. The result says which screen was used.", {
+                "so the user keeps using their phone; the screen_* tools then act there. The result says which screen was used. " +
+                "If it is already on a virtual screen, screen:\"main\" is refused; use present_to_user or stay on agent.", {
             string("package", "Package name", required = true)
             string("activity", "Fully-qualified exported activity (optional)")
             string(SCREEN, SCREEN_DESC, enum = listOf("agent", "main"))

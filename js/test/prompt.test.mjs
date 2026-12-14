@@ -58,6 +58,14 @@ test('hand-off guidance only when both take_user_app and present_to_user are reg
   assert.ok(withHandoff.endsWith('\n\n'))
 })
 
+test('display moves and timed apps get explicit guardrails', () => {
+  const take = { name: 'take_user_app', group: 'screen', risk: 'write', needsUnlock: true }
+  const present = { name: 'present_to_user', group: 'screen', risk: 'write', needsUnlock: true }
+  const text = systemPromptSection('zh-CN', [screen, launch, take, present])
+  for (const s of ['app_on_agent_screen', 'present_to_user', 'Never move tasks between displays', 'Timed apps', 'at most one screen_capture', '托管'])
+    assert.ok(text.includes(s), s)
+})
+
 test('long tasks: no "next round" claims, progress kept with todo_write (#37)', () => {
   const text = systemPromptSection('zh-CN', [screen])
   for (const s of ['keep calling tools until the task is done', 'there is no automatic next round', 'todo_write', 'does not repeat actions', 'what remains'])
