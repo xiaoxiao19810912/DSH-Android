@@ -22,6 +22,18 @@
 
 ## Android UI、交互与运行时
 
+**浮层/状态栏窗口必须在主线程创建、`addView` 与 `removeViewImmediate`；工具协程里挂窗要 `withContext(Dispatchers.Main.immediate)`，后台线程移除要投递回主线程。**
+- DSH 虚拟屏状态栏首版从工具协程直接 `addView`，被 `runCatching` 静默吞掉，真机完全不见状态栏；修复见 `08f02bb`（`AgentScreen.attachStatusBar`、`StatusBarWindows.StatusBarWindow.remove`）。Mika 源码 `RunPhoneStage.kt` 已注明“View 必须在主线程创建（否则 Can't create handler）”；`resolveStatusBar` 的 `ApplicationSharedMemory` 失败也说明窗口只能在 App 进程挂。
+- Seen 1× (2026-12-14, 真机 `screencap` 验收).
+
+**无障碍启用判定必须按 `ComponentName` 的包名+类名匹配；不要用 `flattenToString()` 做字符串包含。**
+- Android 设置把 `enabled_accessibility_services` 存成短组件名（`pkg/.service...`），`ComponentName.flattenToString()` 可能返回全类名，导致服务真实已启用时设置页仍判“未授权”、悬浮球开关打不开；修复见 `08f02bb`（`PermissionCatalog.a11yEnabled`）与 `PermissionCatalogTest`。
+- Seen 1× (2026-12-14, 真机开启无障碍后复验).
+
+**“迁移 Mika UI”必须逐项对照 Mika 源码的交互与视觉（球/胶囊、扇形子按钮、手指控件、状态栏），功能存在不等于 UI 对齐；必须在真机截图上验收，不能只验证逻辑。**
+- 首轮自称迁完“胶囊卡片”，用户真机验收指出四个缺口：悬浮球无 Mika 扇形子按钮、看不到手指形控制、点按不变蓝、虚拟屏状态栏不显示。`937edac` 才补上 `CapsuleBallView`、`FloatingBallArc`、AgentPip 手指开关与状态栏主线程修复；`FloatingBallCard` 也还没有完整覆盖 Mika 自由文本/权限内联等形态。
+- Seen 1× (2026-12-14, 用户真机反馈).
+
 **修复单处输入/焦点/返回栈控件缺陷时，必核对全仓兄弟控件（如 `Composer` 与共享 `DInput`、WebView 弹窗与主页面）并一次性收敛。**
 - `#90` 修复硬件键盘方向键误切焦点时，`924a1ed` 仅改了 `Composer`，同日又在 `8cc43ef` 把设置/搜索/弹窗共用的 `DInput`（57 处调用点）同步迁至 `TextFieldState`；`#49` 登录页弹窗与网页历史返回栈亦分两轮才收口为单处理器（`333e73b` → `7c094e9`）。
 - Seen 2× (2026-11-03, 2026-11-28).
