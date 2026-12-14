@@ -86,7 +86,7 @@ Mika-dev `cap/phone/a11y/UserAppHandoff.kt`、`task/TargetTaskReturn.kt`、`chat
   - 新增 `PermissionCatalogTest` 2 条：短/全组件名、其他服务/前缀/空值。
   - `RemoteRuntimeTest.aNewConnectionTakesOverTheStaleProcessOfTheSameHost` 在本机单独运行也超时（与本轮无关）。
 - `node --test js/test/prompt.test.mjs js/test/experience.test.mjs`：**13/13 通过**。
-- `:app:assembleDebug -Pdsh.fetchShizuku=false`：成功，APK 输出 `DSH-Android-src/app/build/outputs/apk/debug/app-debug.apk`（118 MB（123,705,338 bytes）；含 `assets/engine.zip`、arm64 原生库、内置 Shizuku 资源）。
+- `:app:assembleDebug -Pdsh.fetchShizuku=false`：成功，APK 输出 `DSH-Android-src/app/build/outputs/apk/debug/app-debug.apk`（118 MB，123,705,338 bytes，sha256 前缀 `1479e869d110510a`；含 `assets/engine.zip`、arm64 原生库、内置 Shizuku 资源）。
 
 ### 真机（`b101ea52`，Xiaomi 25113PN0EC / Android 17）
 
