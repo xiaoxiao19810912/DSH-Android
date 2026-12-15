@@ -63,13 +63,12 @@ jobs:
 
       - name: Install host toolchain (clang 19, lld, ninja, xz, ...)
         run: |
+          # Ubuntu 24.04 (noble-updates/universe) ships clang-19/lld-19/llvm-19; no third-party
+          # apt.llvm.org repository is needed. Verified in an OrbStack Ubuntu 24.04 arm64 VM:
+          # clang 19.1.7 + lld 19.1.7 + NDK r29 pass `native/build.sh toolchain`.
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release \
-            python3 ninja-build xz-utils patch git unzip ccache
-          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
-          chmod +x /tmp/llvm.sh
-          sudo /tmp/llvm.sh 19
-          sudo apt-get install -y --no-install-recommends lld-19
+          sudo apt-get install -y --no-install-recommends curl ca-certificates python3 ninja-build \
+            xz-utils patch git unzip ccache clang-19 lld-19 llvm-19
           # native/build.sh expects unversioned names on PATH: clang, clang++, ld.lld, llvm-*
           mkdir -p "$HOME/bin"
           for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-readelf llvm-strip llvm-objcopy llvm-ranlib; do

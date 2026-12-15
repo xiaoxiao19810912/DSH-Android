@@ -32,7 +32,7 @@ release also carries the unstripped `libnode.so` for symbolizing tombstones.
 
 `.github/workflows/native-node.yml` runs `native/build.sh` on a GitHub-hosted `ubuntu-24.04-arm` runner (public
 repositories), or change `runs-on` to a larger/self-hosted Linux arm64 runner when the standard runner is too small or
-slow for the full libnode build. It installs clang-19/lld from `apt.llvm.org`, downloads NDK r29, carries `librg.so`
+slow for the full libnode build. It installs `clang-19`/`lld-19`/`llvm-19` from Ubuntu 24.04's own archive, downloads NDK r29, carries `librg.so`
 over from the existing `native-node24.22.1-*` prebuilt, then packages and uploads the tarball as an Actions artifact.
 A push to `upgrade/dsh-0.3.0-rc.2` touching `native/**` (or manual `workflow_dispatch` with `publish=true`) also creates
 the `native-node24.22.3-*` pre-release **on the repository running the workflow** (use a fork if you cannot publish
