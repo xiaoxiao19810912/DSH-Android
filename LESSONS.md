@@ -14,7 +14,15 @@
 
 **升级上游 `dsh` 或改动 `js/patches/` 后，必跑通 `js/build-engine.sh`（零 fuzz 检验）及全部受影响的 `DSH_STAGE_NM` 引擎测试，不可仅凭局部单测放行。**
 - 升级 `dsh 0.2.2-rc.5`（`37d8b7b`）后接连补修代理直连回退（`c420bcd`）、`dsh-fs-local` 硬链复制回退与补丁零 fuzz 对齐（`6af53d3`）、过滤 `0.2.2` 新增的 web-search 请求记录（`e490359`），以及禁止对应用外部目录 `fsync`（`ec7571c`，`#99`）。
-- Seen 2× (2026-11-24, 2026-12-13).
+- Seen 3× (2026-11-24, 2026-12-13, 2026-12-15). 2026-12-15 升 `dsh 0.3.0-rc.2` 时因 `llm-service-lite` 依赖范围与 `@snnh/llm-api` 线级回归先红后绿；`upgrade-manifest`/`gateway-replay`/`package-files` 与 `build-engine` verify 已把该类问题纳入守卫。
+
+**升级 dsh 小版本不能只对照导出符号：`tools.schemas()`→`getAll()`、`webServer.register`→`webserver/request` waterfall、`working-directory/change`→`workspace-root/change`、`working_directory` 工具被删，都是 0.3 实测断层；每项都要有 0.3 stage 端到端测试或宿主 e2e，不能只靠模块级 fake。**
+- `0.3.0-rc.2` 升级（`3a05117`）：`plugin-extensions` 工具/MCP 列表因 `schemas()` 被删而为空；`plugin-account` loopback 因 `webServer` 改为 `webserver/request` waterfall 导致回调 404；App `Projection`/`SessionStore` 因事件改名丢失工作目录。分别由 `extensions.test.mjs`、`host-e2e` C/D、`ProjectorTest`/`working-directory-engine.test.mjs` 回归锁定；`host-e2e` F 的 deferred 示例改用仍存在的 `job_list`。
+- Seen 1× (2026-12-15, dsh 0.3.0-rc.2 升级).
+
+**协议线迁入新依赖（`@snnh/llm-api`）后，旧 adapter 补丁不能按旧行号机械迁移：必须对真实 fixture 逐项核对线级行为；未上游化部分用单个 vendored 补丁显式登记（manifest + UPSTREAM），并以 `gateway-replay` 全量作门槛。**
+- 0.5.1 将 chat wire 移入 `@snnh/llm-api 0.4.1` 后，`gateway-replay` 从 99 跌到 84；patch 26 + adapter 回显元数据恢复 99/99（`3a05117`，见 `资料/10`、`证据/engine-tests-final-summary.txt`）。
+- Seen 1× (2026-12-15, dsh 0.3.0-rc.2 升级).
 
 **第三方模型网关兼容改动必按厂商/协议精确限定作用域并以真实响应字节 fixture（`js/test/fixtures/gateways/`）锁定，解析异常绝不可伪装为可重试的 `TRANSPORT` 网络错误。**
 - 网关每帧返回 `"usage": null` 曾被 `classifyTransport` 误归为 `TRANSPORT` 重试 ~25s 报断网（patch 16）；OpenAI Responses 推理模型续轮缺 `encrypted_content` 报错（`9df3914`，patch 23）。所有非 Android 专属适配补丁须同步登记 `js/patches/UPSTREAM.md`。

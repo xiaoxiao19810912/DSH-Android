@@ -405,7 +405,7 @@ them schemas. plugin-mode (`deferred.js`) therefore loads definitions on demand,
 - **Deferred**: every device tool, every third-party plugin / MCP tool, and the built-in groups `jobs` (job_*),
   `subagents` (subagent, subagent_fork, list_subagent_models, send_message, interrupt_agent, list_agents, wait_agent,
   team_task_*) and `session`
-  (working_directory, exit_plan_mode). They are hidden with the same per-agent `tools.restrict({ deny })` as excluded
+  (exit_plan_mode; dsh 0.2.2 also had `working_directory`, removed in 0.3.0 — a deferred catalog group may be empty/absent). They are hidden with the same per-agent `tools.restrict({ deny })` as excluded
   tools and listed in a per-agent section `android:deferred-tools` (order 160; `# Tools loaded on demand`, one line per
   group: id, short summary, tool names; extension tools with a one-sentence hint). Fewer than 3 deferrable tools are
   simply loaded (no catalog, no loader).

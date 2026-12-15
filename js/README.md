@@ -228,6 +228,8 @@ silently skipping. All patches are inert on desktop Linux unless the correspondi
 
 Vendored provider adapter: `@snnh/dsh-llm-service-lite` is upgraded to 0.5.1 on the 0.3.0 line (wire protocols live in `@snnh/llm-api` 0.4.1). Provider deltas 14/16/17/18/22/23 are integrated into `js/packages/llm-service-lite/lib/index.js` rather than shipped as patch files; `24-proxy-direct-fallback` now only patches `dsh-http-proxy`. Wire-level patch 17 compatibility that moved into llm-api is restored by `26-llm-api-gateway-compat.patch` (9 hunks on `@snnh/llm-api/dist/openai-chat.js`; temporary vendored/upstream-candidate), so `gateway-replay` runs 99/99; see `UPSTREAM.md` and `证据/engine-tests-final-summary.txt`.
 
+| `26-llm-api-gateway-compat` | `@snnh/llm-api` (0.4.1, dist) | Chat-wire gateway compatibility lost when 0.5.1 moved protocol parsing into llm-api: reasoning fields/shapes (`reasoning_content`/`reasoning`/`reasoning_details`/array thinking parts) and per-turn echo metadata (incl. `extra_content`); choice-level usage/`cached_tokens`; id/index tool-call merging; `eos`/`network_error` finish handling. Temporary vendored upstream-PR candidate; `gateway-replay` 99/99. |
+
 Not patched: `terminal-bash` (`/bin/bash` default) and `dsh-api-workspace-controller` are not mounted by
 dsh-base/sdk-app; `subprocess-local`'s `/bin/sh` fallback is Linux-only (Android uses plain `child_process.spawn`; its
 one-time warning about process-tree containment is expected); `sandbox-local` is handled by profile config. node-pty is
