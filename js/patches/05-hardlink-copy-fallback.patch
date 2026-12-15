@@ -1,6 +1,6 @@
 --- a/@deepseek-ai/dsh-attachment-local/lib/index.js
 +++ b/@deepseek-ai/dsh-attachment-local/lib/index.js
-@@ -4,8 +4,38 @@
+@@ -4,9 +4,39 @@
  import { dshCachePath, resolveDshHome } from "@deepseek-ai/dsh-home-paths";
  import { createHash, randomUUID } from "node:crypto";
  import { constants, createReadStream } from "node:fs";
@@ -8,6 +8,7 @@
 +import { chmod, mkdir, open, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 +import { constants as __dshFsConstants } from "node:fs";
 +import { copyFile as __dshCopyFile, link as __dshNodeLink, lstat as __dshLstat, rename as __dshRename, rm as __dshRm } from "node:fs/promises";
+ import { brandString } from "@deepseek-ai/dsh-brand";
  import { createLazyRequire } from "@deepseek-ai/dsh-lazy-require";
 +
 +// DSH-Android: hard links fail with EACCES/EPERM in Android app storage
@@ -53,10 +54,10 @@
  import { basename, dirname, isAbsolute, join, parse, resolve, toNamespacedPath } from "node:path";
  import { performance } from "node:perf_hooks";
  import { scheduler } from "node:timers/promises";
-@@ -19,6 +21,34 @@
- import { Worker } from "node:worker_threads";
+@@ -22,6 +24,34 @@
  import { currentSessionMessageProjections } from "@deepseek-ai/dsh-session-format-catalog/message-projections";
  import { Readable, pipeline } from "node:stream";
+ import { validateSessionLog } from "@deepseek-ai/dsh-session-store";
 +
 +// DSH-Android: hard links fail with EACCES/EPERM in Android app storage
 +// (SELinux). Fall back to an exclusive copy + rename that keeps link()'s
@@ -90,14 +91,14 @@
  * chain; reads re-scan the artifact on demand and never observe a shorter log
 --- a/@deepseek-ai/dsh-fs-local/lib/index.js
 +++ b/@deepseek-ai/dsh-fs-local/lib/index.js
-@@ -8,7 +8,37 @@
- import { FileSystem, FsError, FsTargetKey, FsVersion, fsErrorFromErrno } from "@deepseek-ai/dsh-fs";
+@@ -9,8 +9,39 @@
  import { randomUUID } from "node:crypto";
- import { createReadStream, realpath } from "node:fs";
--import { chmod, link, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
-+import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm, stat } from "node:fs/promises";
+ import { createReadStream } from "node:fs";
+ import * as fs from "node:fs/promises";
 +import { constants as __dshFsConstants } from "node:fs";
 +import { copyFile as __dshCopyFile, link as __dshNodeLink, lstat as __dshLstat, rename as __dshRename, rm as __dshRm } from "node:fs/promises";
+ import { homedir } from "node:os";
+ import { fileOperation, fileOperationError, fileOperations } from "@deepseek-ai/dsh-util-file-operations";
 +
 +// DSH-Android: hard links fail with EACCES/EPERM in Android app storage
 +// (SELinux), which made `write` of a new file fail (#76). Fall back to an
@@ -126,6 +127,16 @@
 +		await __dshRm(temporary, { force: true }).catch(() => {});
 +	}
 +}
- import { TextDecoder, promisify } from "node:util";
- import { homedir } from "node:os";
++
  //#region lib/types/win32.js
+ /**
+ * Windows security-descriptor helpers for atomic local-file replacement. Koffi loads lazily so
+@@ -133,6 +164,8 @@
+ 				tempName: stagingFileName,
+ 				copyFileDacl: copyFileDaclWin32,
+ 				replaceFile: replaceFileWin32,
++				// DSH-Android (patch 05): publication links through the hard-link/copy fallback.
++				linkFile: link,
+ 				...hooks
+ 			},
+ 			...signal === void 0 ? {} : { signal }

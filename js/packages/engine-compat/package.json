@@ -1,0 +1,20 @@
+{
+  "name": "@dsh-android/engine-compat",
+  "version": "0.1.0",
+  "description": "Thin version adapter between DSH-Android feature plugins and the dsh runtime. All version-dependent internal imports live here; feature plugins use public plugin APIs plus this package.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "main": "index.js",
+  "files": [
+    "package.json",
+    "index.js"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "dsh": "0.3.0-rc.2"
+  }
+}

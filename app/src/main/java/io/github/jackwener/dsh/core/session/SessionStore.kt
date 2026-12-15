@@ -780,7 +780,7 @@ class SessionStore @Inject constructor(
     /** The conversation's working directory (pending or logged) when it cannot be used now, and why (#92). */
     private suspend fun workingDirectoryProblem(sessionId: String): Pair<String, Workspace.Unavailable>? {
         val path = _pendingWorkingDirectories.value[sessionId]
-            ?: flowOf(sessionId).value.events.lastOrNull { it.type == "working-directory/change" }?.data?.s("cwd") ?: return null
+            ?: flowOf(sessionId).value.events.lastOrNull { it.type == "workspace-root/change" || it.type == "working-directory/change" }?.data?.s("cwd") ?: return null
         return Workspace.unavailable(path, hasAllFilesAccess(context)) { java.io.File(it).isDirectory }?.let { path to it }
     }
 

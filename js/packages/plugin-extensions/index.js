@@ -170,6 +170,13 @@ export function apply(ctx) {
   const ownerRow = toolName => { try { return ctx.get('tools')?.ownerOf?.(toolName) } catch { return undefined } }
   const mcpServerOf = toolName => /^mcp__([A-Za-z0-9_-]+?)__/.exec(toolName)?.[1]
   const bundleOfTool = toolName => { const o = ownerRow(toolName); return o?.rowId === undefined ? undefined : rowOwners.get(o.rowId) }
+  const rootToolNames = () => {
+    try {
+      const tools = ctx.get('tools')
+      // dsh 0.3.0 removed schemas(); getAll() is the public root listing. Keep 0.2.2's schemas() fallback.
+      return tools?.getAll?.().map(d => d.name) ?? tools?.schemas?.().map(s => s.name) ?? []
+    } catch { return [] }
+  }
   const extensionsApi = {
     /** Whether [toolName] is a third-party plugin's or an MCP server's tool (mode category `extensions`). */
     isExtensionTool: toolName => toolName.startsWith('mcp__') || bundleOfTool(toolName) !== undefined,
@@ -220,9 +227,7 @@ export function apply(ctx) {
 
   const toolsByBundle = () => {
     const out = new Map()
-    let names = []
-    try { names = ctx.get('tools')?.schemas?.().map(s => s.name) ?? [] } catch {}
-    for (const n of names) {
+    for (const n of rootToolNames()) {
       const b = bundleOfTool(n)
       if (b !== undefined) out.set(b, [...out.get(b) ?? [], n])
     }
@@ -835,8 +840,7 @@ export function apply(ctx) {
     'android/ext/mcp/install': params => exclusive(async () => (await mcp()).install(need(params, 'package'))),
     'android/ext/mcp/remove': params => exclusive(async () => (await mcp()).remove(need(params, 'package'))),
     'android/ext/mcp/status': async () => {
-      let names = []
-      try { names = ctx.get('tools')?.schemas?.().map(s => s.name) ?? [] } catch {}
+      const names = rootToolNames()
       const servers = []
       for (const entry of entries().filter(e => e.options?.name === '@deepseek-ai/dsh-mcp-client')) {
         const serverName = entry.options.config?.serverName ?? entry.options.id

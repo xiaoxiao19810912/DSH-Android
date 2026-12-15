@@ -12,6 +12,8 @@
 // A resumed conversation starts on `initialize`'s route again (the SDK server selects it) until the
 // app sends its route. Sessions the app never describes (plugins' background sessions) keep their own.
 
+import { loadModelSelectionInstaller } from '../engine-compat/index.js'
+
 export const METHOD = 'android/session/model'
 
 /** Bounded Map: drops the oldest entries past `max`. */
@@ -47,7 +49,7 @@ const isRoot = agent => agent?.session?.header?.parentSession === undefined
  * Serve `android/session/model` on [ctx].
  * @param ctx - plugin context (`llm`, `agents` services; `agent/created`, `sdk-extensions/resolve` events).
  * @param options.install - dsh's `installModelSelection` (tests inject a fake); loaded from
- *   `@deepseek-ai/dsh-agent` on first use otherwise.
+ *   `@deepseek-ai/dsh-agent` through engine-compat on first use otherwise.
  */
 export function setupSessionModel(ctx, { install } = {}) {
   /** root session id → selection the app sent. */
@@ -56,7 +58,7 @@ export function setupSessionModel(ctx, { install } = {}) {
   const noticed = new WeakSet()
   let installer = install
   const loadInstaller = async () => {
-    installer ??= (await import('@deepseek-ai/dsh-agent')).installModelSelection
+    installer ??= await loadModelSelectionInstaller()
     return installer
   }
   /** The route [agent] was created with (`initialize`'s for the app's conversations). */

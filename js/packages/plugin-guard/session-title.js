@@ -9,6 +9,8 @@
 // the logged `session/title-llm-request` are dsh-session-title-llm's. A failure only logs: the
 // fallback title stays.
 
+import { loadSessionTitleTools } from '../engine-compat/index.js'
+
 export const name = 'android-session-title'
 export const inject = ['sessionTitle', 'llm', 'sessions']
 
@@ -119,8 +121,10 @@ export function setupSessionTitle(ctx, config, deps = {}) {
   let execute = deps.execute
   let normalize = deps.normalize
   const load = async () => {
-    execute ??= (await import('@deepseek-ai/dsh-session-title-llm')).executeSessionTitleLlm
-    normalize ??= (await import('@deepseek-ai/dsh-session-title')).normalizeSessionTitle
+    if (execute !== undefined && normalize !== undefined) return
+    const tools = await loadSessionTitleTools()
+    execute ??= tools.executeSessionTitleLlm
+    normalize ??= tools.normalizeSessionTitle
   }
 
   /** session id → callbacks waiting for its next `turn/end`. */

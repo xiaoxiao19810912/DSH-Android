@@ -1,0 +1,257 @@
+--- a/@snnh/llm-api/dist/openai-chat.js
++++ b/@snnh/llm-api/dist/openai-chat.js
+@@ -51,14 +51,34 @@
+             const entry = mergeMessageFields(effective.messageFields, { role: 'assistant' });
+             if (message.content !== undefined)
+                 entry.content = convertContent(effective, message.content);
+-            if (message.reasoning?.text && effective.capabilities.reasoningContent) {
+-                entry[effective.fieldMap.reasoningContent ?? 'reasoning_content'] = message.reasoning.text;
++            if (message.reasoning?.text) {
++                // DSH-Android: echo reasoning in the field/shape it arrived in (recorded per turn by the
++                // adapter); history with no fields keeps the upstream capability-gated default.
++                const fields = Array.isArray(message.reasoning.fields) ? message.reasoning.fields : undefined;
++                if (fields === undefined) {
++                    if (effective.capabilities.reasoningContent)
++                        entry[effective.fieldMap.reasoningContent ?? 'reasoning_content'] = message.reasoning.text;
++                }
++                else {
++                    if (fields.includes('content')) {
++                        entry.content = [{ type: 'thinking', thinking: [{ type: 'text', text: message.reasoning.text }] }];
++                    }
++                    if (fields.includes('reasoning'))
++                        entry.reasoning = message.reasoning.text;
++                    if (fields.includes('reasoning_details'))
++                        entry.reasoning_details = Array.isArray(message.reasoning.details) && message.reasoning.details.length > 0
++                            ? message.reasoning.details
++                            : [{ type: 'reasoning.text', text: message.reasoning.text, index: 0 }];
++                    if (fields.includes('reasoning_content'))
++                        entry[effective.fieldMap.reasoningContent ?? 'reasoning_content'] = message.reasoning.text;
++                }
+             }
+             if (message.toolCalls?.length) {
+                 entry.tool_calls = message.toolCalls.map((call) => ({
+                     id: call.id,
+                     type: 'function',
+                     function: { name: call.name, arguments: JSON.stringify(call.input ?? {}) },
++                    ...(call.extraContent === undefined ? {} : { extra_content: call.extraContent }),
+                 }));
+             }
+             out.push(entry);
+@@ -146,10 +166,31 @@
+     return {
+         inputTokens: num(usage.prompt_tokens) ?? 0,
+         outputTokens: num(usage.completion_tokens) ?? 0,
+-        cacheRead: num(obj(usage.prompt_tokens_details)?.cached_tokens) ?? 0,
++        cacheRead: num(obj(usage.prompt_tokens_details)?.cached_tokens) ?? num(usage.cached_tokens) ?? 0,
+         cacheWrite: 0,
+     };
+ }
++function thinkingTextOf(value) {
++    if (typeof value === 'string')
++        return value;
++    if (Array.isArray(value))
++        return value.map((part) => thinkingTextOf(part)).join('');
++    const part = obj(value);
++    if (!part)
++        return '';
++    return str(part.text) ?? str(part.thinking) ?? thinkingTextOf(part.thinking ?? part.content ?? []);
++}
++function reasoningDetailsText(value) {
++    if (!Array.isArray(value))
++        return undefined;
++    const text = value.map((raw) => {
++        const item = obj(raw);
++        if (!item)
++            return '';
++        return str(item.text) ?? str(item.summary) ?? str(item.thinking) ?? '';
++    }).join('');
++    return text.length > 0 ? text : undefined;
++}
+ function parseChunk(effective, data, emit, pending, state) {
+     if (data === '[DONE]') {
+         state.sawStreamEnd = true;
+@@ -181,6 +222,10 @@
+     const choice = obj(choices[0]);
+     if (!choice)
+         return true;
++    // DSH-Android: some gateways (Moonshot Kimi) put the usage object inside the choice.
++    const choiceUsage = usageFrom(json.usage) ?? usageFrom(choice.usage);
++    if (choiceUsage)
++        state.usage = choiceUsage;
+     const delta = obj(choice.delta) ?? {};
+     const content = delta.content;
+     if (typeof content === 'string' && content.length > 0) {
+@@ -188,10 +233,57 @@
+         state.text += content;
+         emit({ type: 'text_delta', text: content });
+     }
+-    const reasoning = str(delta.reasoning_content) ?? str(delta.reasoning);
++    else if (Array.isArray(content)) {
++        // DSH-Android: Mistral/Magistral send array content; text parts are answer text, thinking parts are reasoning.
++        for (const rawPart of content) {
++            const part = obj(rawPart);
++            if (!part)
++                continue;
++            if (part.type === 'text' && typeof part.text === 'string' && part.text.length > 0) {
++                state.sawOutput = true;
++                state.text += part.text;
++                emit({ type: 'text_delta', text: part.text });
++            }
++            else if (part.type === 'thinking' || part.type === 'reasoning') {
++                const thought = thinkingTextOf(part.thinking ?? part.text ?? part);
++                if (thought.length > 0) {
++                    state.sawOutput = true;
++                    state.thinking += thought;
++                    state.reasoningFields ??= [];
++                    if (!state.reasoningFields.includes('content'))
++                        state.reasoningFields.push('content');
++                    emit({ type: 'thinking_delta', text: thought });
++                }
++            }
++        }
++    }
++    // DSH-Android: MiniMax/OpenRouter deliver reasoning_details; prefer an explicit string field when both exist.
++    const rawDetails = delta.reasoning_details;
++    if (Array.isArray(rawDetails)) {
++        state.reasoningDetails ??= new Map();
++        for (const rawItem of rawDetails) {
++            const item = obj(rawItem);
++            if (!item)
++                continue;
++            const detailIndex = num(item.index) ?? 0;
++            const previous = state.reasoningDetails.get(detailIndex) ?? {};
++            const itemText = str(item.text) ?? '';
++            const merged = { ...previous, ...item, text: (str(previous.text) ?? '') + itemText };
++            state.reasoningDetails.set(detailIndex, merged);
++        }
++    }
++    const reasoningField = str(delta.reasoning_content) !== undefined ? 'reasoning_content'
++        : str(delta.reasoning) !== undefined ? 'reasoning'
++            : reasoningDetailsText(rawDetails) !== undefined ? 'reasoning_details' : undefined;
++    const reasoning = str(delta.reasoning_content) ?? str(delta.reasoning) ?? reasoningDetailsText(rawDetails);
+     if (reasoning) {
+         state.sawOutput = true;
+         state.thinking += reasoning;
++        state.reasoningFields ??= [];
++        if (reasoningField !== undefined && !state.reasoningFields.includes(reasoningField))
++            state.reasoningFields.push(reasoningField);
++        if (Array.isArray(rawDetails) && rawDetails.length > 0 && !state.reasoningFields.includes('reasoning_details'))
++            state.reasoningFields.push('reasoning_details');
+         emit({ type: 'thinking_delta', text: reasoning });
+     }
+     const refusal = str(delta.refusal);
+@@ -203,20 +295,55 @@
+     }
+     const calls = delta.tool_calls;
+     if (Array.isArray(calls)) {
++        // DSH-Android: match fragments by id first, then by index; gateways omit index (Gemini) or reuse
++        // index 0 for parallel calls (quirk gateways). Each distinct call id gets its own pending slot.
++        state.toolIndex ??= new Map();
++        state.toolById ??= new Map();
++        state.nextToolKey ??= 0;
+         for (const raw of calls) {
+             const call = obj(raw);
+             if (!call)
+                 continue;
+-            const index = num(call.index) ?? 0;
+             const fn = obj(call.function) ?? {};
+-            const current = pending.get(index) ?? { id: str(call.id) ?? `call_${index}`, name: '', args: '' };
+-            if (str(call.id))
+-                current.id = str(call.id);
++            const rawCallId = str(call.id);
++            const callId = rawCallId !== undefined && rawCallId.length > 0 ? rawCallId : undefined;
++            const declaredIndex = num(call.index);
++            let key;
++            if (callId !== undefined && state.toolById.has(callId)) {
++                key = state.toolById.get(callId);
++            }
++            else if (callId !== undefined) {
++                key = state.nextToolKey++;
++                state.toolById.set(callId, key);
++                if (declaredIndex !== undefined)
++                    state.toolIndex.set(declaredIndex, key);
++            }
++            else if (declaredIndex !== undefined && state.toolIndex.has(declaredIndex)) {
++                key = state.toolIndex.get(declaredIndex);
++            }
++            else if (declaredIndex !== undefined) {
++                key = state.nextToolKey++;
++                state.toolIndex.set(declaredIndex, key);
++            }
++            else if (state.lastToolKey !== undefined) {
++                key = state.lastToolKey;
++            }
++            else {
++                key = state.nextToolKey++;
++            }
++            if (declaredIndex !== undefined && callId !== undefined)
++                state.toolIndex.set(declaredIndex, key);
++            state.lastToolKey = key;
++            const current = pending.get(key) ?? { id: callId ?? `call_${key}`, name: '', args: '' };
++            if (callId !== undefined)
++                current.id = callId;
+             if (str(fn.name))
+                 current.name = str(fn.name);
++            if (call.extra_content !== undefined)
++                current.extraContent = call.extra_content;
+             const argsDelta = str(fn.arguments) ?? '';
+             current.args += argsDelta;
+-            pending.set(index, current);
++            pending.set(key, current);
+             state.sawOutput = true;
+             emit({
+                 type: 'tool_call_delta',
+@@ -227,6 +354,11 @@
+         }
+     }
+     const finish = str(choice.finish_reason);
++    if (finish === 'network_error' || finish === 'error') {
++        // DSH-Android: OpenRouter/Zhipu report a mid-stream failure as finish_reason, not an error frame.
++        // Raise it as a transport-shaped library failure; the adapter's codeOf maps network_error to SERVER.
++        throw new LLMError('TRANSPORT', `provider reported finish_reason "${finish}"`, { provider: effective.providerId, model: effective.id });
++    }
+     if (finish)
+         state.finishReason = finish;
+     return true;
+@@ -240,9 +372,13 @@
+     if (reason === 'content_filter' || reason === 'refusal' || sawRefusal)
+         return 'refusal';
+     if (reason === 'stop')
+-        return 'end_turn';
++        return hasToolCalls ? 'tool_use' : 'end_turn';
+     if (sawStreamEnd && sawOutput)
+         return hasToolCalls ? 'tool_use' : 'end_turn';
++    // DSH-Android: a non-empty provider finish_reason such as "eos"/"sensitive" with content is a
++    // completed turn, not a cut-off stream. Unknown reasons without output still end in error.
++    if (reason !== undefined && sawOutput)
++        return hasToolCalls ? 'tool_use' : 'end_turn';
+     return 'error';
+ }
+ function flushTools(effective, emit, pending) {
+@@ -260,7 +396,7 @@
+                 });
+             }
+         }
+-        emit({ type: 'tool_call', id: call.id, name: call.name, input });
++        emit({ type: 'tool_call', id: call.id, name: call.name, input, ...(call.extraContent === undefined ? {} : { extraContent: call.extraContent }) });
+     }
+     pending.clear();
+ }
+@@ -362,8 +498,15 @@
+         await readSse(handle, { ...spec }, onEvent);
+         const hadToolCalls = pending.size > 0;
+         flushTools(effective, emit, pending);
+-        if (state.thinking)
+-            emit({ type: 'thinking_end', text: state.thinking });
++        if (state.thinking) {
++            const details = state.reasoningDetails === undefined ? undefined : [...state.reasoningDetails.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item);
++            emit({
++                type: 'thinking_end',
++                text: state.thinking,
++                ...(state.reasoningFields === undefined ? {} : { fields: state.reasoningFields }),
++                ...(details === undefined ? {} : { details }),
++            });
++        }
+         if (state.text)
+             emit({ type: 'text_end', text: state.text });
+         const usage = state.usage ?? EMPTY_USAGE;

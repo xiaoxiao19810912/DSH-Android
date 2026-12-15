@@ -42,7 +42,7 @@ cp "$JS_DIR/engine/package.json" "$JS_DIR/engine/package-lock.json" "$STAGE/"
 # js/packages/<dir> → node_modules/<package name>: our @dsh-android packages plus the vendored
 # third-party LLM adapter @snnh/dsh-llm-service-lite (MIT; see its package.json "//vendored").
 log "adding @dsh-android packages + vendored @snnh/dsh-llm-service-lite"
-OUR_PKGS=(bundle-android plugin-device plugin-guard plugin-mode plugin-account plugin-extensions llm-service-lite)
+OUR_PKGS=(bundle-android plugin-device plugin-guard plugin-mode plugin-account plugin-extensions engine-compat llm-service-lite)
 for pkg in "${OUR_PKGS[@]}"; do
   node -e '
     const [src, nm, stagePkg] = process.argv.slice(1)
@@ -177,10 +177,10 @@ links=$(find "$STAGE" -type l | wc -l)
 [[ "$links" -eq 0 ]] || { find "$STAGE" -type l | head >&2; die "$links symlinks remain in the engine tree"; }
 [[ -f "$NM/@deepseek-ai/dsh/lib/bin.js" ]] || die "missing dsh entry point"
 grep -q 'libdsh_flock.so' "$NM/@deepseek-ai/node-addon-system/lib/flock.js" || die "flock patch missing"
-grep -q '"@dsh-android/bundle-android"' "$NM/@deepseek-ai/dsh-official-bundles/lib/index.js" || die "profile template patch missing"
+grep -q 'ensureCustomProfile' "$NM/@dsh-android/plugin-extensions/boot.js" || die "android custom profile boot missing (patch 07 retired)"
 grep -q 'sdkExtensions' "$NM/@deepseek-ai/dsh-sdk-jsonrpc-server/lib/index.js" || die "SDK extension patch missing"
 grep -q 'expose-internals' "$NM/node-addon-require-builtin/lib/index.js" || die "require-builtin patch missing"
-grep -q 'promptTimeZone' "$NM/@deepseek-ai/dsh-sdk-jsonrpc-server/lib/index.js" || die "SDK prompt time-zone patch missing"
+grep -q 'promptTimeZone(params.timeZone)' "$NM/@deepseek-ai/dsh-sdk-jsonrpc-server/lib/index.js" || die "upstream SDK prompt timeZone support missing (patch 11 retired)"
 grep -q 'js patch 25' "$NM/@deepseek-ai/dsh-sdk-jsonrpc-server/lib/index.js" || die "SDK plugin-command query patch (25) missing"
 grep -q '__dshLinkFallbackCodes' "$NM/@deepseek-ai/dsh-fs-local/lib/index.js" || die "fs-local hard-link fallback (patch 05) missing"
 grep -q 'ownedAncestor' "$NM/@deepseek-ai/dsh-attachment-local/lib/index.js" || die "attachment directory-sync patch (13) missing"
@@ -196,7 +196,8 @@ grep -q 'patch 22' "$NM/@snnh/dsh-llm-service-lite/lib/index.js" || die "llm-ser
 grep -q 'patch 23' "$NM/@snnh/dsh-llm-service-lite/lib/index.js" || die "llm-service-lite Responses encrypted reasoning patch (23) missing"
 grep -q 'patch 15' "$NM/@deepseek-ai/dsh-http-proxy/lib/index.js" || die "http-proxy exclusion-glob patch missing"
 grep -q 'patch 24' "$NM/@deepseek-ai/dsh-http-proxy/lib/index.js" && grep -q 'patch 24' "$NM/@snnh/dsh-llm-service-lite/lib/index.js" || die "proxy direct-fallback patch (24) missing"
-grep -q 'appendPluginRecord' "$NM/@deepseek-ai/dsh-session/lib/index.js" || die "dsh-session lacks appendPluginRecord (plugin-mode records its selection with it)"
+grep -q 'state.reasoningDetails ??=' "$NM/@snnh/llm-api/dist/openai-chat.js" || die "llm-api gateway compatibility patch (26) missing"
+grep -q 'appendPluginRecord' "$NM/@deepseek-ai/dsh-session-store/lib/index.js" || die "dsh-session-store lacks appendPluginRecord (android plugins record via engine-compat)"
 [[ -f "$NM/@dsh-android/plugin-mode/index.js" ]] || die "plugin-mode missing"
 grep -q 'executeSessionTitleLlm' "$NM/@deepseek-ai/dsh-session-title-llm/lib/index.js" || die "dsh-session-title-llm missing (plugin-guard session-title.js runs its title calls through it)"
 grep -q 'TRANSLATION_TEXT_LIMIT' "$NM/@deepseek-ai/dsh-experimental-translator/lib/index.js" || die "dsh-experimental-translator missing (plugin-guard translate.js translates reasoning through it)"
@@ -217,7 +218,7 @@ log "no symlinks; entry point and patches verified"
 
 # ── 8. version, zip, digest, report ──────────────────────────────────────────
 INPUT_HASH=$( (cd "$JS_DIR" && cat engine/package-lock.json patches/*.patch \
-  packages/bundle-android/cordis.patch.yml packages/bundle-android/android-env.cjs packages/bundle-android/main.mjs packages/*/package.json packages/plugin-*/*.js packages/plugin-extensions/*.cjs packages/plugin-extensions/*.mjs packages/plugin-extensions/*.json packages/llm-service-lite/lib/index.js scripts/*.mjs build-engine.sh) | sha256sum | cut -c1-10)
+  packages/bundle-android/cordis.patch.yml packages/bundle-android/android-env.cjs packages/bundle-android/main.mjs packages/*/package.json packages/plugin-*/*.js packages/engine-compat/*.js packages/plugin-extensions/*.cjs packages/plugin-extensions/*.mjs packages/plugin-extensions/*.json packages/llm-service-lite/lib/index.js scripts/*.mjs build-engine.sh) | sha256sum | cut -c1-10)
 ENGINE_VERSION="${DSH_VERSION}-a${INPUT_HASH}"
 printf '%s\n' "$ENGINE_VERSION" > "$STAGE/engine-version.txt"
 printf '%s\n' "$ENGINE_VERSION" > "$OUT_DIR/engine-version.txt"

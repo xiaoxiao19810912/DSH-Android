@@ -10,16 +10,11 @@
 // is still the recorded one. A file changed since (by the user, a shell command, another app) stays
 // unobserved, so the policy's freshness guarantee is unchanged.
 
+import { appendPluginRecord } from '../engine-compat/index.js'
+
 export const OBSERVED_TYPE = 'plugin:android-guard/fs-observed'
 /** Distinct files restored per agent (newest first); older ones are re-read on demand. */
 export const RESTORE_LIMIT = 200
-
-let defaultAppend
-async function appendRecord(session, type, data) {
-  defaultAppend ??= import('@deepseek-ai/dsh-session').then(m => m.appendPluginRecord).catch(() => null)
-  const append = await defaultAppend
-  if (typeof append === 'function') append(session, type, data)
-}
 
 /** The newest recorded observation per file in [session]'s log, newest first, at most [limit]. */
 export function recordedObservations(session, limit = RESTORE_LIMIT) {
@@ -38,9 +33,10 @@ export function recordedObservations(session, limit = RESTORE_LIMIT) {
 
 /**
  * Wires the recording and the restore. `fs()` returns dsh's fs service (resolve / stat), or
- * undefined while it is not available; `appendRecord` is injectable for tests.
+ * undefined while it is not available; `appendRecord` defaults to engine-compat's
+ * `appendPluginRecord` (0.3.0: dsh-session-store, 0.2.2: dsh-session) and is injectable for tests.
  */
-export function setupObservations(ctx, { fs = () => ctx.get('fs'), appendRecord: append = appendRecord, log = () => {} } = {}) {
+export function setupObservations(ctx, { fs = () => ctx.get('fs'), appendRecord: append = appendPluginRecord, log = () => {} } = {}) {
   /** session → (targetKey → version) last recorded, so a re-read of an unchanged file adds nothing. */
   const recorded = new WeakMap()
   const recordedOf = session => {

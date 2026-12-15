@@ -76,6 +76,9 @@ export function apply(ctx, config = {}) {
     appPackage: str(config.appPackage) ?? str(process.env.DSH_ANDROID_PACKAGE),
     onComplete: result => notify('account.callback', { result }),
     log: m => log('warn', m),
+    // dsh 0.3.0 dispatches HTTP through the `webserver/request` waterfall (the 0.2.2 webServer.register
+    // routes remain the fallback). The waterfall owns matching the callback origin/path and the state.
+    ...typeof ctx.waterfall === 'function' ? { dispatch: (req, res, next) => ctx.waterfall(ctx, 'webserver/request', req, res, next) } : {},
   })
   ctx.provide('webServer', loopback)
   ctx.effect(() => () => loopback.close(), 'android-account: loopback server')

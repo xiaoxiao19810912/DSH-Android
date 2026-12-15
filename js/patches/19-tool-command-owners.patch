@@ -1,6 +1,6 @@
 --- a/@deepseek-ai/dsh-commands/lib/index.js
 +++ b/@deepseek-ai/dsh-commands/lib/index.js
-@@ -265,7 +265,41 @@
+@@ -257,9 +257,43 @@
  		*/
  		register(definition) {
  			const registered = normalizeDefinition(definition);
@@ -32,20 +32,22 @@
 +					undo();
 +				};
 +			}, { label: "commands.register()" });
-+		}
-+		/**
+ 		}
+ 		/**
 +		* DSH-Android (js patch 19): the Loader entry that registered the most recent live command named `name`.
 +		* @param name - command name.
 +		* @returns `{ entryId, rowId, moduleName }`, or undefined outside any Loader entry.
 +		*/
 +		ownerOf(name) {
 +			return this.registrationOwners?.get(name)?.at(-1);
- 		}
- 		/**
++		}
++		/**
  		* Register the sole authority that resolves staged file receipts for command submissions.
+ 		* @param resolver - Session-aware receipt resolver.
+ 		* @returns disposer that removes this exact resolver.
 --- a/@deepseek-ai/dsh-tools/lib/index.js
 +++ b/@deepseek-ai/dsh-tools/lib/index.js
-@@ -375,6 +375,25 @@
+@@ -377,6 +377,25 @@
  	};
  }
  //#endregion
@@ -69,41 +71,46 @@
 +}
 +//#endregion
  //#region lib/types/index.js
- /** Tool definitions and scoped dispatch to plugin-owned executors. @module */
- /** One scope's complete tool-registry contribution. */
-@@ -432,16 +451,46 @@
+ /** Scoped tool contributions routed to the selected root registry, which answers lookups and dispatch. @module */
+ /** One scope's complete tool contribution. */
+@@ -476,15 +495,31 @@
  	*/
- 	register(definition, options = {}) {
- 		const name = definition.name;
+ 	register(tool) {
+ 		assertToolDefinition(tool);
 +		// DSH-Android (js patch 19): remember which Loader entry registers each tool, so the
 +		// phone can tell a third-party plugin's tools from built-ins (mode category, approvals).
 +		const owner = registrationOwner(this.ctx);
- 		const output = definition.output;
- 		if (output === void 0 || typeof output !== "object" || typeof output.render !== "function" || output.presentationMeta !== void 0 && typeof output.presentationMeta !== "function") throw new TypeError(`tool "${name}" must declare output { schema, render, presentationMeta? }`);
- 		assertSupportedJsonSchema(output.schema);
- 		const timeoutMs = definition.timeoutMs;
- 		if (timeoutMs !== void 0 && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) throw new TypeError(`tool "${name}" timeoutMs must be a positive finite number`);
- 		if (name === "run_code") throw new Error(`tool name "${RUN_CODE_NAME}" is reserved for the PTC mode presentation transport and cannot be registered or shadowed`);
--		return this.layers.effect(this.ctx, (layer) => layer.tools.insert(name, {
--			definition,
--			when: options.when
--		}), { label: "tools.register()" });
-+		return this.layers.effect(this.ctx, (layer) => {
-+			const undo = layer.tools.insert(name, {
-+				definition,
-+				when: options.when
-+			});
++		const insert = (layer) => {
++			const undo = layer.tools.insert(tool.name, tool);
 +			if (owner === void 0) return undo;
 +			const owners = this.registrationOwners ??= /* @__PURE__ */ new Map();
 +			const record = { ...owner };
-+			owners.set(name, [...owners.get(name) ?? [], record]);
++			owners.set(tool.name, [...owners.get(tool.name) ?? [], record]);
 +			return () => {
-+				const left = (owners.get(name) ?? []).filter((item) => item !== record);
-+				if (left.length === 0) owners.delete(name);
-+				else owners.set(name, left);
++				const left = (owners.get(tool.name) ?? []).filter((item) => item !== record);
++				if (left.length === 0) owners.delete(tool.name);
++				else owners.set(tool.name, left);
 +				undo();
 +			};
-+		}, { label: "tools.register()" });
++		};
+ 		this.read(() => {
+ 			const offered = findToolCandidate(void 0, this.ownLayer()?.includes.values() ?? [], tool.name, void 0);
+ 			if (offered !== void 0) resolveToolCandidate(tool.name, mergeToolCandidate(offered, tool));
+ 		});
+ 		const guidance = tool.guidance;
+-		if (guidance === void 0) return this.layers.effect(this.ctx, (layer) => layer.tools.insert(tool.name, tool), { label: "tools.register()" });
++		if (guidance === void 0) return this.layers.effect(this.ctx, insert, { label: "tools.register()" });
+ 		const section = guidance.section ?? `tool:${tool.name}`;
+ 		return this.ctx.effect(function* () {
+-			yield this.layers.effect(this.ctx, (layer) => layer.tools.insert(tool.name, tool), { label: "tools.register()" });
++			yield this.layers.effect(this.ctx, insert, { label: "tools.register()" });
+ 			const tools = this.guidanceTools.get(section) ?? [];
+ 			this.guidanceTools.set(section, tools);
+ 			tools.push(tool);
+@@ -500,6 +535,21 @@
+ 				text: (context) => this.guidanceText(tools, guidance, context)
+ 			});
+ 		}.bind(this), "tools.register()");
 +	}
 +	/**
 +	* DSH-Android (js patch 19): the Loader entry that registered the most recent live tool
@@ -121,4 +128,4 @@
 +		};
  	}
  	/**
- 	* Restrict global tools for the calling agent scope. Empty filters, unknown
+ 	* Render a guidance section for the viewing scope.

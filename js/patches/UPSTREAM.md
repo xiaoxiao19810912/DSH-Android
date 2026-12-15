@@ -1,5 +1,17 @@
 # Upstreaming the provider patches
 
+> **0.3.0-rc.2 migration status (2026-12-15).** `@snnh/dsh-llm-service-lite` is now vendored at **0.5.1**
+> (dsh 0.3.0 line; wire protocols moved into `@snnh/llm-api` 0.4.1). Deltas 14 / 16 / 17 / 18 / 22 / 23 are
+> **integrated into `js/packages/llm-service-lite/lib/index.js`**, not shipped as separate patch files; their
+> `DSH-Android (patch NN)` markers remain for provenance. `24-proxy-direct-fallback` now only patches
+> `dsh-http-proxy` (the llm-service-lite half is integrated too). The upstream drafts below are retained as
+> issue/PR material; "as is" claims describe the 0.2.1 patches, not the 0.5.1 integration. Wire-level 17
+> behaviour (reasoning fields/shapes and echo, choice usage, Gemini/reused-index tool calls, unusual finish
+> reasons, LM Studio 200 error and 400-echo retry) is restored by **`26-llm-api-gateway-compat.patch`**
+> against `@snnh/llm-api` 0.4.1 (`dist/openai-chat.js`, 9 hunks) + the vendored adapter. With 26 in place
+> `gateway-replay` is 99/99 (was 84/99 at 21:22). Patch 26 is a temporary vendored upstream PR candidate
+> for snnh/llm-api; remove it once upstream carries these fixes. No upstream PR was submitted.
+
 Status: **nothing submitted**. This file checks whether each patch that touches model requests could
 go upstream, names the upstream, and drafts the issue / PR text. Before filing, re-check against the
 current upstream release; the line numbers in our patches are against the versions pinned here.

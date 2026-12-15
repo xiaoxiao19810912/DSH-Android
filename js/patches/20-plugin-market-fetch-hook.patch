@@ -1,7 +1,7 @@
 --- a/@deepseek-ai/dsh-plugin-market/lib/index.js
 +++ b/@deepseek-ai/dsh-plugin-market/lib/index.js
-@@ -1426,7 +1426,9 @@
- 			}, { cause });
+@@ -1617,7 +1617,9 @@
+ 		async fetchIndexBody(url, signal, failed) {
  			let response;
  			try {
 -				response = await fetch(url, {

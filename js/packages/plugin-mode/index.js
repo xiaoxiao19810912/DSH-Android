@@ -25,6 +25,7 @@ import {
   CATALOG_ORDER, CATALOG_SECTION, LOADED_RECORD, LOADER, catalogGroups, catalogSection, deferredGroup, isDeferredBuiltin,
   loadedInLog, loaderDefinition, resolveLoad,
 } from './deferred.js'
+import { appendPluginRecord } from '../engine-compat/index.js'
 
 export const name = 'android-mode'
 export const inject = ['tools']
@@ -178,13 +179,10 @@ export function recordedModeId(session) {
   return undefined
 }
 
-let defaultAppend
-/** dsh's plugin-record writer (an ignorable, never model-visible log entry), loaded on first use. */
+/** dsh's plugin-record writer (an ignorable, never model-visible log entry); engine-compat owns
+ *  the 0.3 session-store / 0.2 session split. The caller logs a failed record, never a silent no-op. */
 async function appendRecord(session, type, data) {
-  defaultAppend ??= import('@deepseek-ai/dsh-session').then(m => m.appendPluginRecord).catch(() => null)
-  const append = await defaultAppend
-  if (typeof append !== 'function') return
-  append(session, type, data)
+  await appendPluginRecord(session, type, data)
 }
 
 /** Bounded Map: drops the oldest entries past `max`. */
@@ -228,6 +226,13 @@ export function apply(ctx, config = {}) {
 
   /** Names a restriction on [agent]'s scope may name (dsh rejects unknown ones). */
   const restrictable = agent => {
+    // dsh 0.3.0: tools.names(scope) returns { restrictable, known }; view()/schemas() are gone.
+    // An empty list here would make `deny` empty and silently remove every mode restriction, so
+    // prefer the explicit 0.3 API and only fall back to the 0.2.2 shapes for the old engine.
+    try {
+      const names = ctx.tools.names?.(agent)?.restrictable
+      if (names instanceof Set) return [...names]
+    } catch {}
     try {
       const names = ctx.tools.view?.(agent)?.restrictableNames
       if (names instanceof Set) return [...names]

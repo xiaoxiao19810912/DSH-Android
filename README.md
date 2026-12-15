@@ -136,7 +136,7 @@ OUT_DIR=<engineOut> js/build-engine.sh
 ./gradlew :app:assembleDebug -Pdsh.engineOut=<engineOut>
 ```
 
-- 预编译产物的标签由 Node 版本加上全部原生补丁的哈希生成（比如 `native-node24.22.1-caacecde44`）。只有升级 Node 或改动原生补丁时才需要重编：先运行 `native/build.sh`，再用 `native/prebuilt.sh publish` 发布。
+- 预编译产物的标签由 Node 版本加上全部原生补丁的哈希生成（比如 `native-node24.22.3-caacecde44`）。只有升级 Node 或改动原生补丁时才需要重编：先运行 `native/build.sh`，再用 `native/prebuilt.sh publish` 发布。
 - 主机端到端测试（真实调用 DeepSeek API）：`node js/test/host-e2e.mjs`，API key 放在一个文件里，用环境变量 `DSH_E2E_KEY_FILE` 指定路径（默认是 `~/.config/dsh/deepseek_api_key`）。
 
 </details>

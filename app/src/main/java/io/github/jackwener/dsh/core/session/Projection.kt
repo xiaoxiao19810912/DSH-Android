@@ -470,7 +470,8 @@ object Projector {
                     if (t.number != null && d.i("turn") != null && d.i("turn") != t.number) return@let
                     t.outcome = TurnOutcome(d.s("reason") ?: "done", TodoCounts.of(d.o("todos")), d.i("nudges") ?: 0, d.s("kind"))
                 }
-                "working-directory/change" -> cwd = d.s("cwd") ?: cwd
+                // dsh 0.3.0 writes workspace-root/change; 0.2.2 logs (and resumed old sessions) use working-directory/change.
+                "workspace-root/change", "working-directory/change" -> cwd = d.s("cwd") ?: cwd
                 "compaction/start" -> current(e.time, e.seq).blocks += Block.Compaction("m${d.s("compactionId") ?: e.seq}", true, 0, 0, "", false)
                 "compaction/summary" -> {
                     val key = "m${d.s("compactionId")}"

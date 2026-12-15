@@ -1,20 +1,9 @@
-DSH-Android patch 24: a proxy that refuses connections is skipped (dsh-http-proxy), and the address a
-transport failure actually hit is named (vendored @snnh/dsh-llm-service-lite 0.2.1). Applies on top
-of 15 (dsh-http-proxy) and 14, 16, 17, 18, 22, 23 (llm-service-lite).
-
-The app hands the engine Android's proxy for the default network (EngineProxy). Android's own HTTP
-stack treats that proxy as a preference: when it refuses the connection, it connects directly. undici's
-ProxyAgent has no fallback. A capture or VPN app's local proxy (Reqable, HttpCanary: 127.0.0.1:port)
-left in the Wi-Fi settings after the app stopped therefore failed every engine request with
-ECONNREFUSED while the app's model test, through HttpURLConnection, passed (#75); and the message
-named the endpoint (`ECONNREFUSED ollama.com:443`), not the dead proxy. Now:
- - dsh-http-proxy's global dispatcher checks that a proxy accepts TCP connections (≤ 1.5 s, the
-   answer trusted for 30 s) before routing through it, and connects directly while it does not;
-   transitions are logged without credentials;
- - llm-service-lite's transport cause appends the address that failed when it is not the endpoint's
-   own: `ECONNREFUSED ollama.com:443 via proxy 127.0.0.1:9000 (connection refused)`, or
-   `… at <resolved address>` (e.g. a DNS answer of 127.0.0.1).
-
+DSH-Android patch 24 (dsh-http-proxy only): a proxy that refuses connections is skipped.
+Applies on top of 15 (dsh-http-proxy) and upstream dsh 0.3.0-rc.2. The llm-service-lite half of this
+patch (naming the address a transport failure actually hit, `via proxy` / `at <resolved address>`)
+is integrated directly into the vendored @snnh/dsh-llm-service-lite 0.5.1 lib/index.js as part of
+the provider upgrade (see js/packages/llm-service-lite and 资料/10-provider-upgrade.md), so this
+file carries only the dsh-http-proxy hunk. `grep 'patch 24'` still finds the marker in both files.
 --- a/@deepseek-ai/dsh-http-proxy/lib/index.js
 +++ b/@deepseek-ai/dsh-http-proxy/lib/index.js
 @@ -403,9 +403,9 @@
@@ -127,24 +116,3 @@ named the endpoint (`ECONNREFUSED ollama.com:443`), not the dead proxy. Now:
  }
  /**
  * Route this process's outbound HTTP through `policy`.
---- a/@snnh/dsh-llm-service-lite/lib/index.js
-+++ b/@snnh/dsh-llm-service-lite/lib/index.js
-@@ -2982,6 +2982,18 @@
- 	const url = typeof baseURL === "string" ? URL.parse(baseURL) : null;
- 	if (url !== null && url.hostname !== "") target = `${url.hostname}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
- 	else if (typeof root?.address === "string") target = `${root.address.includes(":") ? `[${root.address}]` : root.address}${root.port === void 0 ? "" : `:${root.port}`}`;
-+	// DSH-Android (patch 24): the address actually refused when it is not the endpoint's own, e.g. the
-+	// proxy every request goes through, so "ollama.com:443" is not blamed for a dead local proxy.
-+	if (url !== null && url.hostname !== "" && typeof root?.address === "string" && root.port !== void 0 && root.address !== url.hostname.replace(/^\[|\]$/gu, "")) {
-+		const at = `${root.address.includes(":") ? `[${root.address}]` : root.address}:${root.port}`;
-+		const targetHost = url.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
-+		const isLoopback = targetHost === "localhost" || targetHost === "::1" || targetHost.startsWith("127.");
-+		const proxy = URL.parse((url.protocol === "http:" ? process.env.HTTP_PROXY ?? process.env.http_proxy : process.env.HTTPS_PROXY ?? process.env.https_proxy) ?? "");
-+		const proxyHost = proxy?.hostname.replace(/^\[|\]$/gu, "") ?? "";
-+		const proxyIsIp = proxyHost.includes(":") || /^[\d.]+$/u.test(proxyHost);
-+		const viaProxy = !isLoopback && proxy !== null && String(root.port) === (proxy.port || (proxy.protocol === "https:" ? "443" : "80")) && (proxyHost === root.address || !proxyIsIp);
-+		target += viaProxy ? ` via proxy ${at}` : ` at ${at}`;
-+	}
- 	const own = typeof root?.message === "string" ? redactUrls(root.message).replace(/\s+/gu, " ").trim().slice(0, 200) : "";
- 	// DSH-Android (patch 16): a failure with no coded or described cause still names itself
- 	// (`TypeError: fetch failed`), so the user never gets a bare host:port and nothing else.

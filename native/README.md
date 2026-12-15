@@ -4,7 +4,7 @@ Builds what the `:engine` process loads:
 
 | Output | jniLibs name | What |
 |---|---|---|
-| `libnode.so` | `libnode.so` | Node.js v24.22.1 as a shared library, bionic arm64, min API 29 |
+| `libnode.so` | `libnode.so` | Node.js v24.22.3 as a shared library, bionic arm64, min API 29 |
 | `libdshengine.so` | `libdshengine.so` | JNI wrapper: `NodeRuntime.nativeStart(String[] args, int stdin, int stdout, int stderr)` → `node::Start()` |
 | `libdshnode.so` | `libdshnode.so` | `node` executable for child processes (bundled pnpm, JS MCP servers, plugins spawning `node`): Node's own `main()` → `node::Start()`, PIE, `DT_NEEDED libnode.so`, `RUNPATH $ORIGIN` |
 | `libc++_shared.so` | `libc++_shared.so` | from the NDK r29 sysroot |
@@ -63,7 +63,7 @@ Avoid global configure changes: a global define rebuilds all of V8. Prefer targe
 Stages:
 
 1. **toolchain**: writes `$WORK/android-tc/bin/target-{cc,cxx}` wrappers.
-2. **node**: downloads and sha256-checks `node-v24.22.1.tar.xz`, applies `patches/node/*.patch`, builds the `libnode`
+2. **node**: downloads and sha256-checks `node-v24.22.3.tar.xz`, applies `patches/node/*.patch`, builds the `libnode`
    ninja target, strips it into `$OUT/libnode.so` (unstripped copy in `$WORK/out/symbols/`), copies `libc++_shared.so`.
 3. **headers**: `tools/install.py --headers-only` into `$WORK/out/node-headers/include/node` (this build's headers and
    `config.gypi`, used by the JNI wrapper and addons).
@@ -101,7 +101,7 @@ to run a target binary on the build host).
 
 ## Patches (`patches/node/`)
 
-From Termux `packages/nodejs-lts` (Node 24.22.1), applied with `patch -p1`:
+From Termux `packages/nodejs-lts` (Node 24.22.3), applied with `patch -p1`:
 
 | Patch | Why |
 |---|---|

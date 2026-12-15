@@ -4,7 +4,8 @@
   "private": true,
   "description": "npm project whose production install is the DSH-Android engine tree (dsh pinned exactly).",
   "dependencies": {
-    "@deepseek-ai/dsh": "0.2.2-rc.5",
+    "@deepseek-ai/dsh": "0.3.0-rc.2",
+    "@snnh/llm-api": "^0.4.1",
     "pnpm": "11.28.9"
   },
   "overrides": {

@@ -15,6 +15,8 @@
 // source events copied (0: nothing to keep, no session is written and the app's prompt creates it);
 // `closers` are the child's synthetic closing events, which the app logs after its copy of the prefix.
 
+import { loadSessionRuntime } from '../engine-compat/index.js'
+
 export const METHOD = 'android/session/fork'
 
 /** Events that make a turn's content: a human message after one of them is not the turn's first. */
@@ -58,13 +60,17 @@ export function normalizeForkParams(params) {
 export function setupSessionFork(ctx, deps = {}) {
   let buildForkSeed = deps.buildForkSeed
   let validate = deps.validate
+  let runtime
   const load = async () => {
-    buildForkSeed ??= (await import('@deepseek-ai/dsh-session/fork')).buildForkSeed
-    if (validate === undefined) {
-      const { Session } = await import('@deepseek-ai/dsh-session')
-      // The same seed validation a live Session runs; the detached instance is discarded.
-      validate = (id, seed, header, inherited) => { Session.create(id, seed, header, inherited, ctx.get('sessions')?.messageProjections) }
-    }
+    if (buildForkSeed !== undefined && validate !== undefined) return
+    // engine-compat picks the installed layout: 0.3.0 takes buildForkSeed from dsh-session's main
+    // entry and the Session implementation from dsh-session-store; 0.2.2 takes both from dsh-session.
+    runtime ??= await loadSessionRuntime()
+    buildForkSeed ??= runtime.buildForkSeed
+    // The same seed validation a live Session runs: 0.3.0 runs the store's validateSessionLog
+    // (the two stages Session construction runs) on the detached seed; 0.2.2 constructs a detached
+    // Session, which is discarded. Both validate header, seed events, inherited cut and surface.
+    validate ??= (id, seed, header, inherited) => runtime.validateForkSeed(id, seed, header, inherited, ctx.get('sessions')?.messageProjections)
   }
 
   /** The source's events and header: the live session's (flushed first), else the stored log. */
@@ -104,7 +110,7 @@ export function setupSessionFork(ctx, deps = {}) {
       isSeeded: true,
       ...header.agentPreset === undefined ? {} : { agentPreset: header.agentPreset },
     }
-    validate(childSessionId, seed, childHeader, inherited)
+    await validate(childSessionId, seed, childHeader, inherited)
     const handle = await persistence.create(childHeader, { inheritedEventCount: inherited })
     try {
       await handle.append(seed)

@@ -187,8 +187,9 @@ an offset past its log (`LogSeqs`), never treating a seq as a cross-generation i
   else dsh refuses with `session "<id>" already exists`. The app answers that refusal (a session whose events never
   reached it) with `session/resume` and the prompt again (#57, js/test/session-open-engine.test.mjs). A deleted
   conversation's id is never sent again: the engine keeps its log.
-  `session/prompt` also accepts an optional `clientTimeZone` (IANA); the app does not send it, so the engine uses its
-  process `TZ` (patch 11). Each request carries a
+  `session/prompt` also accepts dsh's optional `timeZone` (UTC or IANA Area/Location); the app does not send it, so
+  the engine samples its process `TZ` (`android-env.cjs` applies `DSH_ANDROID_TZ`). dsh 0.3.0 provides this
+  natively; patch 11 is retired. Each request carries a
   `dsh-time-context` reading (date, time, zone, elapsed time) so relative requests ("tomorrow 7:00") resolve.
   `session/prompt` takes an optional `mode: 'followup' | 'steer'` (patch 21; default `followup`, dsh's own: a new turn
   after the running one). **插话发送 / 立即发送 send `mode: 'steer'` while the session runs**: dsh's `Agent.steer` puts
@@ -236,8 +237,8 @@ an offset past its log (`LogSeqs`), never treating a seq as a cross-generation i
   to its composer).
 - `session/working-directory/set { sessionId, path }` → `{ cwd }` (dsh 0.2.2, #76): 工作目录 in the composer (a folder of
   HOME picked in the system folder picker through the app's documents provider, or one on shared storage). dsh keeps it per session in the log
-  (`working-directory/change`) and tells the model with a `user/message` `source { kind: 'working-directory' }` at its next
-  step (the chat shows it as a quiet 工作目录 line); the agent's own `working_directory` tool changes the same directory. A
+  (dsh 0.2.2: `working-directory/change`; dsh 0.3.0+: `workspace-root/change`; `Projection` and `SessionStore` accept both so old logs and resumed sessions keep their folder) and tells the model with a `user/message` `source { kind: 'working-directory' }` at its next
+  step (the chat shows it as a quiet 工作目录 line). dsh 0.2.2 also had an agent `working_directory` tool; dsh 0.3.0 removed that tool, so the app's `session/working-directory/set` and the session's restored `workspace-root` remain the way to change it. A
   conversation the engine does not have yet gets it right before its first `session/prompt` (after `android/session/model`).
   #92: the folder may also be on shared storage (`com.android.externalstorage.documents` tree URIs mapped to real paths:
   `primary:` → `/storage/emulated/0`, `<uuid>:` → `/storage/<uuid>`), which needs all-files access; HOME, `DSH_HOME` and
@@ -590,7 +591,7 @@ later, or send an SMS twice after a retry). The rules:
   rows (browser connection, uploads, workspaces, file references, `present`) and experimental bundles; shell →
   `/system/bin/sh`; DeepSeek web search on, through DeepSeek Messages search on every route (`web.searchProvider:
   deepseek-official`; dsh 0.2.2's default for non-DeepSeek routes is the per-search-billed DeepSeek Search API).
-- `patches/`: platform `android` support (flock loader → `DSH_NATIVE_DIR`, require-builtin → `--expose-internals`), `bash -c` → `/system/bin/sh -c`, attachment hard-link → copy fallback, ripgrep path → `PATH`, android profile template, sharp wasm, SDK extension methods, SDK prompt time zone, SDK prompt steer, SDK query routing of plugin commands, tool/command owners, plugin-market fetch hook; sandbox chain: none on android (approval-only). node-pty is not patched (no terminal row is mounted; `libdsh_pty.so` is unused).
+- `patches/`: platform `android` support (flock loader → `DSH_NATIVE_DIR`, require-builtin → `--expose-internals`), `bash -c` → `/system/bin/sh -c`, attachment hard-link → copy fallback, ripgrep path → `PATH`, sharp wasm, SDK extension methods, SDK prompt steer, SDK query routing of plugin commands, tool/command owners, plugin-market fetch hook; sandbox chain: none on android (approval-only). node-pty is not patched (no terminal row is mounted; `libdsh_pty.so` is unused).
 
 ## 5. Remote mode: a computer's dsh over SSH (#51)
 
@@ -663,4 +664,3 @@ command, provider, model, share-key switch, trusted host key) plus the active wo
 passphrase and the environment text in `SecretStore` (`remote-<id>-password|key|passphrase|env`). Each conversation
 row records its runtime in `sessions.hostId` (null = this phone; Room v7). Deleting a host entry deletes its secrets
 and its conversations on the phone; dsh's own session logs on the computer stay.
-

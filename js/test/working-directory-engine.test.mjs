@@ -1,7 +1,7 @@
 // #76: a conversation's working directory (工作目录) on a built stage tree. The app sends dsh 0.2.2's
 // `session/working-directory/set` right before a new conversation's first `session/prompt` (SessionStore
 // sendPendingWorkingDirectory): the first model request already runs in that folder, the log has the
-// `working-directory/change` record before the turn and dsh's notice (`source.kind: working-directory`,
+// dsh 0.3.0's `workspace-root/change` record before the turn and dsh's notice (`source.kind: working-directory`,
 // the chat's 工作目录 line) inside it, and a resumed session keeps the folder.
 //   DSH_STAGE_NM=<WORK_DIR>/stage/node_modules node --test js/test/working-directory-engine.test.mjs
 import { test, before, after } from 'node:test'
@@ -132,7 +132,8 @@ test('set before the first prompt: the first request runs there; record before t
   // The system prompt's working-directory context of the first request (messages JSON-encoded twice).
   assert.ok(chats.at(-1).includes(`Current working directory: \\"${blog}\\"`), chats.at(-1).slice(0, 3000))
   const mine = events.filter(e => e.sessionId === sessionId)
-  const change = mine.findIndex(e => e.type === 'working-directory/change')
+  // dsh 0.3.0 renamed working-directory/change to workspace-root/change; old logs keep working-directory/change.
+  const change = mine.findIndex(e => e.type === 'workspace-root/change' || e.type === 'working-directory/change')
   const start = mine.findIndex(e => e.type === 'turn/start')
   const notice = mine.findIndex(e => e.type === 'user/message' && e.data?.source?.kind === 'working-directory')
   assert.equal(mine[change]?.data?.cwd, blog, JSON.stringify(mine.map(e => e.type)))

@@ -19,6 +19,7 @@
 //     todos despite a nudge) | continue_limit; plugin-guard's budget refusal records `budget`.
 //     `turn/end`'s own reason covers the rest (error, aborted, max-tokens).
 import { randomUUID } from 'node:crypto'
+import { appendPluginRecord } from '../engine-compat/index.js'
 
 export const OUTCOME_TYPE = 'plugin:android-guard/turn-outcome'
 /** `source.kind` of the injected continuation message (the app shows it as a notice, not as the user's). */
@@ -92,14 +93,7 @@ export function nudgeText({ open, next, nudges, claims }, limit = CONTINUE_LIMIT
     (claims && open === 0 ? ' If the task is in fact finished, give the final reply.' : '')
 }
 
-let defaultRecord
 let defaultMessage
-/** Appends an ignorable plugin record (dsh-session's appendPluginRecord, like plugin-mode). */
-async function appendRecord(session, type, data) {
-  defaultRecord ??= import('@deepseek-ai/dsh-session').then(m => m.appendPluginRecord).catch(() => null)
-  const append = await defaultRecord
-  if (typeof append === 'function') append(session, type, data)
-}
 async function userMessage(input) {
   defaultMessage ??= import('@deepseek-ai/dsh-llm').then(m => m.createUserMessage).catch(() => null)
   const create = await defaultMessage
@@ -122,9 +116,11 @@ function openTurnEvents(session, turn) {
 /**
  * Installs the continuation at `agent/turn-stopping` and returns `record(session, data)` for other
  * turn-ending decisions (the budget refusal). Options: `limit`, `log(ctx, level, text)`,
- * `appendRecord`, `createMessage` (tests).
+ * `appendRecord`, `createMessage` (tests). Defaults: engine-compat's `appendPluginRecord` (an
+ * ignorable session record; 0.3.0 writes through dsh-session-store, 0.2.2 through dsh-session) and
+ * dsh-llm's `createUserMessage`.
  */
-export function setupContinuation(ctx, { limit = CONTINUE_LIMIT, log = () => {}, appendRecord: append = appendRecord, createMessage = userMessage } = {}) {
+export function setupContinuation(ctx, { limit = CONTINUE_LIMIT, log = () => {}, appendRecord: append = appendPluginRecord, createMessage = userMessage } = {}) {
   const record = (session, data) => Promise.resolve(append(session, OUTCOME_TYPE, data)).catch(error => log(ctx, 'warn', `turn outcome not recorded: ${error?.message ?? error}`))
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
     const session = agent?.session

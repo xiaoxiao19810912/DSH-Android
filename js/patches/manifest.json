@@ -1,0 +1,344 @@
+{
+  "schema": 1,
+  "engine": "0.3.0-rc.2",
+  "updatedAt": "2026-12-15",
+  "note": "W0 patch budget. Active patches ship in js/patches and apply cleanly to the pinned engine; retired entries are either removed (07/11) or integrated into vendored provider source (14/16/17/18/22/23). Class A=Android platform/runtime, B=generic upstream gap, C=network/general, D=vendored provider adapter. Patch 26 is the single vendored llm-api wire patch (0.4.1) restoring gateway compatibility lost in the 0.5.1 move.",
+  "classes": {
+    "A": "Android platform/runtime (must follow upstream; keep minimal)",
+    "B": "Generic upstream extension gap (narrow, upstream-first)",
+    "C": "Network/general upstreamable fix",
+    "D": "Vendored provider adapter patch (upstream/upgrade target)"
+  },
+  "patches": {
+    "01-flock-android": {
+      "class": "A",
+      "owner": "platform",
+      "purpose": "Load libdsh_flock.so via DSH_NATIVE_DIR instead of a generic native addon path",
+      "targets": [
+        "@deepseek-ai/node-addon-system/lib/flock.js"
+      ],
+      "upstream": "Android platform",
+      "status": "active",
+      "tests": [
+        "node --test js/test/package-files.test.mjs",
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/profile-custom.test.mjs"
+      ]
+    },
+    "02-require-builtin-expose-internals": {
+      "class": "A",
+      "owner": "platform",
+      "purpose": "Expose Node internals to the Android preload/runtime build",
+      "targets": [
+        "node-addon-require-builtin/lib/index.js"
+      ],
+      "upstream": "Android platform",
+      "status": "active",
+      "tests": [
+        "node --test js/test/package-files.test.mjs",
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/profile-custom.test.mjs"
+      ]
+    },
+    "04-shell-system-bin-sh": {
+      "class": "A",
+      "owner": "platform",
+      "purpose": "Run shell commands through /system/bin/sh because Android has no bash",
+      "targets": [
+        "@deepseek-ai/dsh-bash-local/lib/index.js"
+      ],
+      "upstream": "Android platform",
+      "status": "active",
+      "tests": [
+        "node --test js/test/package-files.test.mjs",
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/profile-custom.test.mjs"
+      ]
+    },
+    "05-hardlink-copy-fallback": {
+      "class": "A",
+      "owner": "platform",
+      "purpose": "Fall back from hard link to copy when Android SELinux/storage refuses hard links (fs/session/attachment)",
+      "targets": [
+        "@deepseek-ai/dsh-attachment-local/lib/index.js",
+        "@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js",
+        "@deepseek-ai/dsh-fs-local/lib/index.js"
+      ],
+      "upstream": "Android platform",
+      "status": "active",
+      "tests": [
+        "node --test js/test/package-files.test.mjs",
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/profile-custom.test.mjs"
+      ]
+    },
+    "06-ripgrep-from-path": {
+      "class": "A",
+      "owner": "platform",
+      "purpose": "Resolve ripgrep from PATH on Android",
+      "targets": [
+        "@deepseek-ai/dsh-util-ripgrep/lib/index.js"
+      ],
+      "upstream": "Android platform",
+      "status": "active",
+      "tests": [
+        "node --test js/test/package-files.test.mjs",
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/profile-custom.test.mjs"
+      ]
+    },
+    "07-android-profile-template": {
+      "class": "A",
+      "owner": "platform",
+      "purpose": "Inject the android profile into dsh-official-bundles PROFILE_TEMPLATES",
+      "targets": [
+        "@deepseek-ai/dsh-official-bundles/lib/index.js"
+      ],
+      "upstream": "Android profile",
+      "status": "retired",
+      "reason": "Android now owns $DSH_HOME/profiles/android/package.json as a custom profile; dsh 0.3.0 loads existing custom profiles without PROFILE_TEMPLATES"
+    },
+    "09-sharp-wasm-android": {
+      "class": "A",
+      "owner": "platform",
+      "purpose": "Use the sharp WASM build on Android",
+      "targets": [
+        "sharp/dist/sharp.cjs"
+      ],
+      "upstream": "Android platform",
+      "status": "active",
+      "tests": [
+        "node --test js/test/package-files.test.mjs",
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/profile-custom.test.mjs"
+      ]
+    },
+    "10-sdk-extension-methods": {
+      "class": "B",
+      "owner": "sdk",
+      "purpose": "Generic SDK extension hook: sdkExtensions service + sdk-extensions/resolve + notify",
+      "targets": [
+        "@deepseek-ai/dsh-sdk-jsonrpc-server/lib/index.js"
+      ],
+      "upstream": "Android<->engine SDK",
+      "status": "active",
+      "tests": [
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/mode-03-compat.test.mjs",
+        "node --test js/test/mode.test.mjs"
+      ]
+    },
+    "11-sdk-prompt-time-zone": {
+      "class": "B",
+      "owner": "sdk",
+      "purpose": "Stamp the phone time zone on SDK prompts before upstream supported timeZone",
+      "targets": [
+        "@deepseek-ai/dsh-sdk-jsonrpc-server/lib/index.js"
+      ],
+      "upstream": "Android<->engine SDK",
+      "status": "retired",
+      "reason": "dsh 0.3.0 supports prompt.timeZone and samples the process TZ; android-env.cjs sets TZ from DSH_ANDROID_TZ"
+    },
+    "12-spill-sweep-android": {
+      "class": "A",
+      "owner": "platform",
+      "purpose": "Android spill cleanup behaviour",
+      "targets": [
+        "@deepseek-ai/dsh-spill-local/lib/index.js"
+      ],
+      "upstream": "Android platform",
+      "status": "active",
+      "tests": [
+        "node --test js/test/package-files.test.mjs",
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/profile-custom.test.mjs"
+      ]
+    },
+    "13-attachment-dir-sync-android": {
+      "class": "A",
+      "owner": "platform",
+      "purpose": "fsync only app-owned attachment directories; tolerate fs without dir fsync",
+      "targets": [
+        "@deepseek-ai/dsh-attachment-local/lib/index.js"
+      ],
+      "upstream": "Android platform",
+      "status": "active",
+      "tests": [
+        "node --test js/test/package-files.test.mjs",
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/profile-custom.test.mjs"
+      ]
+    },
+    "14-llm-lite-transport-cause": {
+      "class": "D",
+      "owner": "provider",
+      "purpose": "Name the transport failure cause in llm-service-lite",
+      "targets": [
+        "@snnh/dsh-llm-service-lite/lib/index.js"
+      ],
+      "upstream": "provider adapter",
+      "status": "retired",
+      "reason": "Integrated into the vendored @snnh/dsh-llm-service-lite 0.5.1 adapter (0.4.3+ moved wire logic to @snnh/llm-api); llm-service-lite transport failures now name their root cause. No independent patch file is needed; markers remain in js/packages/llm-service-lite/lib/index.js."
+    },
+    "15-http-proxy-exclusion-globs": {
+      "class": "C",
+      "owner": "network",
+      "purpose": "Support Android/Java NO_PROXY host globs",
+      "targets": [
+        "@deepseek-ai/dsh-http-proxy/lib/index.js"
+      ],
+      "upstream": "network",
+      "status": "active",
+      "tests": [
+        "node --test js/test/provider-network.test.mjs"
+      ]
+    },
+    "16-llm-lite-usage-null-parse-errors": {
+      "class": "D",
+      "owner": "provider",
+      "purpose": "Tolerate usage:null and classify response parse errors correctly",
+      "targets": [
+        "@snnh/dsh-llm-service-lite/lib/index.js"
+      ],
+      "upstream": "provider adapter",
+      "status": "retired",
+      "reason": "Integrated into the vendored @snnh/dsh-llm-service-lite 0.5.1 adapter (0.4.3+ moved wire logic to @snnh/llm-api); llm-service-lite tolerates usage:null and classifies response parse errors. No independent patch file is needed; markers remain in js/packages/llm-service-lite/lib/index.js."
+    },
+    "17-llm-lite-reasoning-echo-gateway-compat": {
+      "class": "D",
+      "owner": "provider",
+      "purpose": "Gateway compatibility and reasoning echo-back",
+      "targets": [
+        "@snnh/dsh-llm-service-lite/lib/index.js"
+      ],
+      "upstream": "provider adapter",
+      "status": "retired",
+      "reason": "Integrated into the vendored @snnh/dsh-llm-service-lite 0.5.1 adapter (0.4.3+ moved wire logic to @snnh/llm-api); llm-service-lite gateway compatibility / reasoning echo. No independent patch file is needed; markers remain in js/packages/llm-service-lite/lib/index.js."
+    },
+    "18-llm-lite-route-headers-model-access": {
+      "class": "D",
+      "owner": "provider",
+      "purpose": "Route headers and model access for llm-service-lite",
+      "targets": [
+        "@snnh/dsh-llm-service-lite/lib/index.js"
+      ],
+      "upstream": "provider adapter",
+      "status": "retired",
+      "reason": "Integrated into the vendored @snnh/dsh-llm-service-lite 0.5.1 adapter (0.4.3+ moved wire logic to @snnh/llm-api); llm-service-lite route headers and model access. No independent patch file is needed; markers remain in js/packages/llm-service-lite/lib/index.js."
+    },
+    "19-tool-command-owners": {
+      "class": "B",
+      "owner": "extensions",
+      "purpose": "Record Loader entry ownership for tools/commands (ownerOf) used by extension rows/modes/approvals",
+      "targets": [
+        "@deepseek-ai/dsh-commands/lib/index.js",
+        "@deepseek-ai/dsh-tools/lib/index.js"
+      ],
+      "upstream": "Android<->engine extension",
+      "status": "active",
+      "tests": [
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/mode-03-compat.test.mjs",
+        "node --test js/test/mode.test.mjs"
+      ]
+    },
+    "20-plugin-market-fetch-hook": {
+      "class": "B",
+      "owner": "extensions",
+      "purpose": "Redirect plugin market index fetches through the Android mirror/fetch fallback",
+      "targets": [
+        "@deepseek-ai/dsh-plugin-market/lib/index.js"
+      ],
+      "upstream": "plugin market",
+      "status": "active",
+      "tests": [
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/mode-03-compat.test.mjs",
+        "node --test js/test/mode.test.mjs"
+      ]
+    },
+    "21-sdk-prompt-steer": {
+      "class": "B",
+      "owner": "sdk",
+      "purpose": "Expose mode:steer on SDK session/prompt and clear unclaimed pending input on resume",
+      "targets": [
+        "@deepseek-ai/dsh-sdk-jsonrpc-server/lib/index.js"
+      ],
+      "upstream": "Android<->engine SDK",
+      "status": "active",
+      "tests": [
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/mode-03-compat.test.mjs",
+        "node --test js/test/mode.test.mjs"
+      ]
+    },
+    "22-llm-lite-declared-reasoning": {
+      "class": "D",
+      "owner": "provider",
+      "purpose": "Declared reasoning levels for third-party models",
+      "targets": [
+        "@snnh/dsh-llm-service-lite/lib/index.js"
+      ],
+      "upstream": "provider adapter",
+      "status": "retired",
+      "reason": "Integrated into the vendored @snnh/dsh-llm-service-lite 0.5.1 adapter (0.4.3+ moved wire logic to @snnh/llm-api); llm-service-lite declared reasoning levels. No independent patch file is needed; markers remain in js/packages/llm-service-lite/lib/index.js."
+    },
+    "23-llm-lite-responses-encrypted-reasoning": {
+      "class": "D",
+      "owner": "provider",
+      "purpose": "OpenAI Responses encrypted reasoning compatibility",
+      "targets": [
+        "@snnh/dsh-llm-service-lite/lib/index.js"
+      ],
+      "upstream": "provider adapter",
+      "status": "retired",
+      "reason": "Integrated into the vendored @snnh/dsh-llm-service-lite 0.5.1 adapter (0.4.3+ moved wire logic to @snnh/llm-api); llm-service-lite OpenAI Responses encrypted reasoning. No independent patch file is needed; markers remain in js/packages/llm-service-lite/lib/index.js."
+    },
+    "24-proxy-direct-fallback": {
+      "class": "C",
+      "owner": "network",
+      "purpose": "dsh-http-proxy direct-connection fallback (vendored llm-service-lite side is integrated into 0.5.1)",
+      "targets": [
+        "@deepseek-ai/dsh-http-proxy/lib/index.js"
+      ],
+      "upstream": "keep the http-proxy hunk; upstreamable; llm side now in vendored adapter",
+      "status": "active",
+      "tests": [
+        "node --test js/test/provider-network.test.mjs",
+        "node --test js/test/gateway-replay.test.mjs"
+      ]
+    },
+    "25-sdk-query-plugin-commands": {
+      "class": "B",
+      "owner": "sdk",
+      "purpose": "Route third-party plugin slash commands through session/query as typed",
+      "targets": [
+        "@deepseek-ai/dsh-sdk-jsonrpc-server/lib/index.js"
+      ],
+      "upstream": "Android<->engine SDK",
+      "status": "active",
+      "tests": [
+        "node --test js/test/upgrade-manifest.test.mjs",
+        "node --test js/test/mode-03-compat.test.mjs",
+        "node --test js/test/mode.test.mjs"
+      ]
+    },
+    "26-llm-api-gateway-compat": {
+      "status": "active",
+      "class": "D",
+      "owner": "provider",
+      "title": "llm-api chat wire gateway compatibility (0.5.1 regression restore)",
+      "purpose": "Restore the old patch-17 wire compatibility now that @snnh/llm-api 0.4.1 owns the chat-completions parser: reasoning_content/reasoning/reasoning_details and array thinking parts; per-turn echo field/shape (incl. extra_content) recorded in replay metadata; choice-level usage and cached_tokens; id/index tool-call merging (Gemini no-index, reused index); finish_reason eos/network_error/stop-with-tools; LM Studio 200 text-error mapping comes from the vendored adapter. Temporary vendored patch; upstream PR candidate to snnh/llm-api.",
+      "targets": [
+        "@snnh/llm-api/dist/openai-chat.js"
+      ],
+      "tests": [
+        "node --test js/test/gateway-replay.test.mjs",
+        "node --test js/test/provider-protocol.test.mjs",
+        "node --test js/test/provider-reasoning.test.mjs",
+        "node --test js/test/provider-network.test.mjs"
+      ],
+      "upstream": "@snnh/llm-api (github.com/snnh/llm-api): upstream the parser/echo fields or keep this single patch until 0.5.x includes them; not submitted."
+    }
+  }
+}

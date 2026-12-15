@@ -11,8 +11,12 @@
     "./bridge": "./bridge.js",
     "./package.json": "./package.json"
   },
-  "files": ["index.js", "bridge.js", "package.json"],
+  "files": [
+    "index.js",
+    "bridge.js",
+    "package.json"
+  ],
   "engines": {
-    "dsh": "0.2.2-rc.5"
+    "dsh": "0.3.0-rc.2"
   }
 }

@@ -97,9 +97,25 @@
   disabled: true
 - id: office-kit
   disabled: true
-- id: tool-office
+# dsh 0.3.0: tool-office was removed; its successor tool-document stays off on the phone.
+- id: tool-document
   disabled: true
 - id: workspace-dependencies
+  disabled: true
+# dsh 0.3.0 sdk-app additions: the phone does not render recommendation blocks, document tools,
+# Cordis runtime inspection, or the desktop shared MCP fleet (plugin-extensions owns the phone's
+# MCP rows and asks before tools are called). Keep these off until each is explicitly adopted.
+- id: action-cards
+  disabled: true
+- id: creation-recommendations
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: cordis-host-runner
+  disabled: true
+- id: tool-cordis
+  disabled: true
+- id: mcp-manager
   disabled: true
 # Desktop-host rows dsh-sdk-app mounts: the browser RPC transport and uploads (`connection` would
 # also serve its /api on android-account's loopback login server), the workspace registry, @-mention
@@ -135,9 +151,7 @@
   disabled: true
 - id: command-goal
   disabled: true
-# tmux context is meaningless on Android (no tmux).
-- id: tmux-context
-  disabled: true
+# dsh 0.3.0 removed the tmux-context row (its agent context moved); nothing to disable here.
 # Cold start: the OTel exporter stack (+ got) and the pi-ai multi-provider adapter (+ openai,
 # Anthropic, Google, Bedrock SDKs) were ~half of all modules loaded at boot (1002 → ~500).
 # Telemetry export is off on the phone. Third-party models go through the much lighter
@@ -150,7 +164,7 @@
 # ── rows dsh-sdk-app mounts ─────────────────────────────────────────────────
 # Current date/time/zone on each request (relative tasks: "alarm tomorrow 7:00", "SMS from the
 # last hour", rule_create epochs). The zone is the process zone: the app sets TZ /
-# DSH_ANDROID_TZ (android-env applies it); SDK prompts carry it as clientTimeZone (patch 11).
+# DSH_ANDROID_TZ (android-env applies it); dsh 0.3.0 samples it natively (patch 11 retired).
 # `tool-ask-user` (ask_user_question → user-question/ask) needs nothing here: the app shows
 # tap-to-choose cards; unattended runs get automatic "nobody is available" answers from plugin-guard.
 - id: time-context

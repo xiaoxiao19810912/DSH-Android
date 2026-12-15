@@ -1,9 +1,11 @@
 --- a/@deepseek-ai/dsh-sdk-jsonrpc-server/lib/index.js
 +++ b/@deepseek-ai/dsh-sdk-jsonrpc-server/lib/index.js
-@@ -435,6 +435,16 @@
+@@ -542,6 +542,16 @@
+ 			this.transport.notify("session.status", {
+ 				sessionId: String(agent.session.id),
  				status
- 			});
- 		}));
++			});
++		}));
 +		// DSH-Android (js patch 21): a turn that ends in an error stops the driver with input steered
 +		// into it still unclaimed (dsh would hand it to whatever prompt comes next). Run it now, as a
 +		// turn of its own, once this idle has been reported.
@@ -12,14 +14,12 @@
 +			setImmediate(() => {
 +				if (this.shuttingDown || this.ctx.agents.get(agent.id) !== agent || agent.status !== "idle") return;
 +				if (agent.inbox?.hasPending === true && typeof agent.wakeDriver === "function") agent.wakeDriver();
-+			});
-+		}));
+ 			});
+ 		}));
  		this.disposers.push(ctx.on("session/created", (session) => {
- 			const parentSession = session.header.parentSession;
- 			if (session.header.origin !== "subagent" || parentSession === void 0) return;
-@@ -516,8 +526,14 @@
- 			content,
- 			source: clientTimeZone === void 0 ? { kind: "user" } : { kind: "user", rpcId: randomUUID(), clientTimeZone }
+@@ -649,8 +659,14 @@
+ 				clientTimeZone
+ 			}
  		});
 -		rec.handle.agent.followup(message);
 -		return { messageId: message.id };
@@ -34,21 +34,26 @@
  	}
  	/**
  	* Dispatch text as a Desktop-style input; native commands own Session state changes.
-@@ -595,7 +611,12 @@
+@@ -732,10 +748,17 @@
+ 			this.scheduledSessions.delete(sessionId);
+ 			const record = await restoration;
+ 			this.assertLiveAgent(record, sessionId);
++			// DSH-Android (js patch 21): a session restored by a reminder may carry input a dead
++			// process never claimed; drop it too, unless a live delivery has already started a turn.
++			discardUnclaimedInbox(record);
  			return {};
  		}
  		if (this.sessions.has(sessionId) || this.sessionCreations.has(sessionId)) throw new Error(`SDK session is already open or opening: ${sessionId}`);
--		await this.openSession(sessionId, true);
-+		const rec = await this.openSession(sessionId, true);
+-		await this.openSession(sessionId, true, params.permissionMode);
++		const rec = await this.openSession(sessionId, true, params.permissionMode);
 +		// DSH-Android (js patch 21): input a dead process never ran (a steer or a queued prompt still
 +		// pending in the log) is dropped, with a logged inbox splice: the app hands it back to the
 +		// user, and the next prompt would otherwise claim it again along with its own message.
-+		const inbox = rec.handle.agent.inbox;
-+		if (rec.handle.agent.status === "idle" && inbox?.hasPending) inbox.clear();
++		discardUnclaimedInbox(rec);
  		return {};
  	}
  	/**
-@@ -815,6 +836,12 @@
+@@ -1003,6 +1026,17 @@
  	}
  };
  //#endregion
@@ -58,6 +63,11 @@
 +	if (value === "steer") return "steer";
 +	throw new TypeError("session/prompt mode must be \"followup\" or \"steer\"");
 +}
- /** DSH-Android: a canonical IANA zone for prompt sources, or undefined (dsh-time-context rejects others). */
- function promptTimeZone(value) {
- 	const zone = typeof value === "string" && value !== "" ? value : process.env.TZ;
++/** DSH-Android (js patch 21): drop pending inbox input a dead process never claimed, once its session is restored idle. */
++function discardUnclaimedInbox(record) {
++	const agent = record.handle.agent;
++	if (agent.status === "idle" && agent.inbox?.hasPending) agent.inbox.clear();
++}
+ //#region lib/types/index.js
+ /**
+ * SDK-facing JSON-RPC plugin over stdio. The selected dsh profile decides

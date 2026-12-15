@@ -8,8 +8,8 @@
 +import { chmod, mkdir, open, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
  import { constants as __dshFsConstants } from "node:fs";
  import { copyFile as __dshCopyFile, link as __dshNodeLink, lstat as __dshLstat, rename as __dshRename, rm as __dshRm } from "node:fs/promises";
- import { createLazyRequire } from "@deepseek-ai/dsh-lazy-require";
-@@ -388,14 +388,42 @@
+ import { brandString } from "@deepseek-ai/dsh-brand";
+@@ -389,13 +389,41 @@
  	/* v8 ignore next -- Windows cannot open directory handles; NTFS metadata journaling owns entry durability there. */
  	if (process.platform === "win32") return;
  	/* v8 ignore start -- Windows cannot exercise directory fsync; POSIX behavior tests enforce this peer. */
@@ -32,7 +32,7 @@
  		await handle.close();
  	}
  	/* v8 ignore stop */
- }
++}
 +const DIRECTORY_SYNC_UNSUPPORTED = new Set(["EINVAL", "EROFS", "ENOTSUP", "EOPNOTSUPP"]);
 +/**
 +* DSH-Android (patch 13): the highest ancestor of `home` (itself included) that this uid owns. Only
@@ -49,11 +49,10 @@
 +		if (owner !== uid) break;
 +	}
 +	return level;
-+}
+ }
  /**
  * Create one private directory tree and persist every ancestor entry up to a
- * caller-vouched durable boundary. The walk deliberately ignores what mkdir
-@@ -426,13 +454,17 @@
+@@ -427,13 +455,17 @@
  }
  /**
  * Establish this process's proof that one DSH_HOME entry and every ancestor

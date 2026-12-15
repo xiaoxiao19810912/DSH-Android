@@ -689,9 +689,10 @@ if (PHASES.has('F')) {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
       const chunk = o => res.write(`data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', created: 1, model: 'fake-chat', ...o })}\n\n`)
       // Deferred tools on a route without mid-conversation tool changes: the first answer loads a tool.
+      // (dsh 0.3.0 removed the working_directory tool; job_list is a deferred built-in that still exists.)
       const msgs = JSON.stringify(json?.messages ?? [])
       if (msgs.includes('LOADCHECK') && !(json?.messages ?? []).some(m => m.role === 'tool')) {
-        chunk({ choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_load_1', type: 'function', function: { name: 'load_tools', arguments: '{"names":["working_directory"]}' } }] }, finish_reason: null }] })
+        chunk({ choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_load_1', type: 'function', function: { name: 'load_tools', arguments: '{"names":["job_list"]}' } }] }, finish_reason: null }] })
         chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })
         res.end('data: [DONE]\n\n')
         return
@@ -760,7 +761,7 @@ if (PHASES.has('F')) {
     const fnames = r => (r?.body?.tools ?? []).map(x => x.function?.name)
     const sys = r => JSON.stringify((r?.body?.messages ?? []).filter(m => m.role === 'system'))
     check('F: load_tools on a plain OpenAI-compatible route: the next request offers the loaded tool, same system prompt',
-      lcReqs.length >= 2 && fnames(lcReqs[0]).includes('load_tools') && !fnames(lcReqs[0]).includes('working_directory') && fnames(lcReqs[1]).includes('working_directory') && sys(lcReqs[0]) === sys(lcReqs[1]),
+      lcReqs.length >= 2 && fnames(lcReqs[0]).includes('load_tools') && !fnames(lcReqs[0]).includes('job_list') && fnames(lcReqs[1]).includes('job_list') && sys(lcReqs[0]) === sys(lcReqs[1]),
       `requests=${lcReqs.length} added=${fnames(lcReqs[1]).filter(n => !fnames(lcReqs[0]).includes(n))}`)
     // A model the account may not use: MODEL_NOT_AVAILABLE, not AUTH.
     await withTimeout(sdk.request('initialize', { cwd: home, provider: 'fake', model: 'locked-chat', approvalRequests: true, capabilities: { userQuestions: true } }), 60_000, 'initialize F locked')

@@ -1,12 +1,13 @@
-import { CONTEXT_WINDOW_EXCEEDED_CODE, IMAGE_OFFLOAD_REQUIRED_CODE, LlmAdapter, LlmError, ProviderRequestId, ReasoningEffortId, RetryPolicySchema, ToolCallId, assertUsableApiKey, attributionHeaders, isContextWindowExceededError, isQuotaExceededError, offloadedImageText, requiredImageOffload, resolveRetryPolicy, textOnlyImageText } from "@deepseek-ai/dsh-llm";
+import { IMAGE_OFFLOAD_REQUIRED_CODE, LlmAdapter, LlmError, ReasoningEffortId, RetryPolicySchema, ToolCallId, attributionHeaders, isContextWindowExceededError, isQuotaExceededError, offloadedImageText, requiredImageOffload, resolveRetryPolicy, textOnlyImageText } from "@deepseek-ai/dsh-llm";
 import { launchEnvironmentOf } from "@deepseek-ai/dsh-launch-environment";
 import { deepEqualJson, isJsonValue } from "@deepseek-ai/dsh-util-values";
 import { MAX_TIMER_DELAY_MS, idleWatchdog, timeoutOf } from "@deepseek-ai/dsh-timeout";
 import { longEdgeDimensions, requestImageDimensions } from "@deepseek-ai/dsh-attachment";
+import { createLLM, isLLMError } from "@snnh/llm-api";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import z from "@deepseek-ai/schemastery";
-import { EventSourceParserStream, ParseError } from "eventsource-parser/stream";
 /** Long-edge ceiling for one request image; a larger source is scaled down, never up. */
 const IMAGE_MAX_DIMENSION = 4096;
 /**
@@ -30,22 +31,17 @@ function requestImageTarget(model, source) {
 		width: source.width,
 		height: source.height
 	} : requestImageDimensions(source.width, source.height, budget);
+	const capped = Math.max(projected.width, projected.height) > 4096 ? longEdgeDimensions(source.width, source.height, IMAGE_MAX_DIMENSION) : projected;
+	const target = model.imageMaxBytes ?? 2097152;
 	return {
-		...Math.max(projected.width, projected.height) > 4096 ? longEdgeDimensions(source.width, source.height, IMAGE_MAX_DIMENSION) : projected,
-		maxBytes: model.imageMaxBytes ?? 2097152
+		...capped,
+		maxImageBytes: target,
+		imageTargetBytes: target
 	};
 }
 /** Visit every image block of one request, in conversation order. */
 function visitImageBlocks(messages, visit) {
 	for (const message of messages) for (const block of message.content) if (block.type === "image") visit(block);
-}
-/**
-* The base64 data URL one request version is carried as.
-* @param version - request bytes read from the attachment provider.
-* @returns `data:` URL naming the encoded media type.
-*/
-function imageDataUrl(version) {
-	return `data:${version.mediaType};base64,${Buffer.from(version.data).toString("base64")}`;
 }
 /**
 * The text one offloaded occurrence contributes: the placeholder the durable
@@ -78,15 +74,21 @@ async function prepareRequestImages(model, messages, attachments, budget, signal
 	if (references.length === 0) return versions;
 	if (attachments === void 0) throw new LlmError("llm-service-lite: this model declares image input, but no attachment provider is mounted", "INVALID_CONFIG");
 	const bytesById = /* @__PURE__ */ new Map();
-	for (const block of references) {
+	const reads = /* @__PURE__ */ new Map();
+	const readOf = (block) => {
 		const ref = block.attachment;
-		let version = versions.get(ref.attachmentId);
-		if (version === void 0) {
-			version = await attachments.readImageRequest(ref, requestImageTarget(model, ref), signal);
-			versions.set(ref.attachmentId, version);
+		let work = reads.get(ref.attachmentId);
+		if (work === void 0) {
+			work = attachments.readImageRequest(ref, requestImageTarget(model, ref), signal);
+			reads.set(ref.attachmentId, work);
 		}
-		bytesById.set(ref.attachmentId, version.bytes);
-	}
+		return work;
+	};
+	await Promise.all(references.map(async (block) => {
+		const version = await readOf(block);
+		versions.set(block.attachment.attachmentId, version);
+		bytesById.set(block.attachment.attachmentId, version.bytes);
+	}));
 	const overBudget = requiredImageOffload(messages, budget, (block) => bytesById.get(block.attachment.attachmentId));
 	if (overBudget > 0) throw new LlmError(`llm-service-lite: provider image request exceeds the route budget; ${String(overBudget)} more oldest occurrence(s) must be offloaded.`, IMAGE_OFFLOAD_REQUIRED_CODE, { offloadImages: overBudget });
 	return versions;
@@ -146,260 +148,788 @@ function imageRequestPricing(model) {
 	}) };
 }
 //#endregion
-//#region lib/types/official-catalog.js
+//#region lib/types/failure.js
 /**
-* Conversion of an official model-configuration file into this adapter's own
-* profile vocabulary.
+* Translation of `@snnh/llm-api` failures into the harness taxonomy.
 *
-* An official file — the catalog an official deployment ships as
-* `providers/data/<provider>.json` — groups its entries by API and keys each
-* model by `<type>:<id>`; this adapter serves one protocol per route and names
-* every model by its bare id. The conversion therefore materializes a route
-* profile: the API becomes `interfaceType`, `baseUrl` becomes `baseURL`, each
-* chat entry becomes a model with its capacities, input modalities, and
-* thinking levels, and a model's sampling parameters become its request
-* defaults. A field this adapter has no counterpart for is reported one by
-* one instead of guessed, so a converted profile states exactly what the
-* official file stated and nothing more.
+* The library classifies a failure at the provider boundary — it knows the HTTP
+* status, the retry hint, and whether the wire or the request was at fault —
+* while the harness routes on its own stable codes and lets the agent's
+* recovery layer decide what to repeat. The two vocabularies overlap, but they
+* are not the same one, and two of the differences decide behaviour:
 *
-* @module dsh-llm-service-lite/official-catalog
+* - the library folds a provider rate limit into `QUOTA`, while the harness
+*   separates a retryable `RATE_LIMIT` from a terminal `QUOTA`; and
+* - the library recognises an oversized prompt only by a narrow set of
+*   wordings, while the harness's `CONTEXT_WINDOW_EXCEEDED` is what makes
+*   compaction run and retry instead of the turn failing for good.
+*
+* This module therefore classifies from the facts the library exposes (status,
+* code, and message) rather than trusting its code alone, and it keeps the
+* provider's own retry hint beside the result.
+*
+* @module dsh-llm-service-lite/failure
 */
-/** Official API names this adapter serves, and the protocol each becomes. */
-const OFFICIAL_APIS = {
-	"openai-completions": "openai-chat-completions",
-	"openai-responses": "openai-responses",
-	"anthropic-messages": "anthropic-messages"
-};
-/** Official model types this adapter serves; every other type is reported. */
-const OFFICIAL_CHAT_TYPE = "chat";
-/** Effort levels an official thinking map may name, in this adapter's order. */
-const LEVELS_FROM_OFFICIAL = [
-	"minimal",
-	"low",
-	"medium",
-	"high",
-	"xhigh",
-	"max"
+/**
+* Provider wordings the shared harness classifiers do not cover.
+*
+* The harness's `isContextWindowExceededError` deliberately matches the
+* provider-neutral phrasings ("maximum context length", "too long for this
+* model/context"). Anthropic spells the same condition as
+* `prompt is too long: 208310 tokens > 200000 maximum` and its request
+* byte-size limit as `request_too_large`; neither contains the word "context".
+* Missing them would leave the compaction recovery path unreachable on a
+* Messages route.
+*/
+const PROVIDER_CONTEXT_OVERFLOW = /prompt (?:is )?too long|request_too_large|input is too long for (?:the )?requested model/iu;
+/** Anthropic spells an exhausted account balance this way; the shared quota patterns do not. */
+const PROVIDER_QUOTA_EXHAUSTED = /credit balance is too low/iu;
+/**
+* DSH-Android (patch 17): exhausted-balance wordings the shared patterns miss: Zhipu 1113 欠费,
+* SiliconFlow 余额不足 / "balance is insufficient", Volcano Ark `AccountOverdueError`, DashScope `Arrearage`, Moonshot
+* `exceeded_current_quota_error` (the shared `\bquota\b` does not match inside an identifier).
+*/
+// DSH-Android: DashScope answers an overdue account with a 400 "Access denied, please make sure your
+// account is in good standing."; @snnh/llm-api 0.4.1 drops the body's Arrearage code, so keep the phrase.
+const PROVIDER_QUOTA_EXHAUSTED_EXTRA = /欠费|余额不足|额度不足|额度已用(?:完|尽)|AccountOverdue|Arrearage|exceeded_current_quota|balance (?:is )?insufficient|account is in good standing/iu;
+/** DSH-Android (patch 18). The account has not enabled the model, or may not use it. Not retried. */
+const MODEL_NOT_AVAILABLE_CODE = "MODEL_NOT_AVAILABLE";
+/** The model must be switched on first: Ark `ModelNotOpen`, 未开通. */
+const MODEL_NOT_ACTIVATED = /not (?:been )?activated|has not activated|activate the model|ModelNotOpen|model is not enabled|not subscribed to (?:this|the) model|未开通|请开通|需要开通|开通后/iu;
+/** The account / project / key may not use it: DashScope `Model.AccessDenied`, Zhipu 1220, SiliconFlow 30011, OpenAI project access. */
+const MODEL_ACCESS_DENIED = /\bno access\b|\b(?:do|does|did)(?:n't| not) have access\b|access (?:is )?denied|AccessDenied|permission denied|no permission|insufficient permissions?|not authori[sz]ed to (?:use|access)|not available (?:for|to) (?:your|this) (?:account|organization|project|key)|无权限|无权访问|没有权限|没有访问权限|无访问权限|暂未开放|未授权访问/iu;
+/** "Does not exist" wording: a typo'd model id, which a 404 / 400 means first (OpenAI's 404 says "does not exist or you do not have access"). */
+const MODEL_MISSING = /does not exist|not exist|no such model|not found|unknown model|模型不存在|找不到模型/iu;
+/** Key complaints and region blocks keep their own codes. */
+const NOT_MODEL_ACCESS = /invalid[ _-]?api[ _-]?key|incorrect api key|api key (?:is )?(?:not valid|invalid)|invalid (?:authentication|token)|authentication fails|令牌已过期|鉴权失败|密钥无效|api key 无效|unsupported_country|country|region|territory|地区/iu;
+/**
+* DSH-Android (patch 18). An HTTP 4xx (not 401 / 402 / 429) whose text says the model is not
+* activated for the account, or (on a 403, or without "does not exist" wording) that access is
+* denied. Before this, a 403 of that kind was AUTH and the user was told the key was wrong.
+*/
+function isModelUnavailable(detail, status) {
+	if (status === void 0 || status < 400 || status >= 500 || status === 401 || status === 402 || status === 429) return false;
+	if (NOT_MODEL_ACCESS.test(detail)) return false;
+	if (MODEL_NOT_ACTIVATED.test(detail)) return true;
+	if (!MODEL_ACCESS_DENIED.test(detail)) return false;
+	return status === 403 || !MODEL_MISSING.test(detail);
+}
+/** DSH-Android (patch 18). `llm-service-lite: model "<id>" is not available to this account: <server text>`. */
+function modelUnavailableMessage(model, serverMessage) {
+	const own = redactUrls(String(serverMessage)).replace(/\s+/gu, " ").trim().slice(0, 500);
+	const who = typeof model === "string" && model !== "" ? `model "${model}"` : "the model";
+	return `llm-service-lite: ${who} is not available to this account: ${own}`;
+}
+/** DSH-Android (patch 18). An RFC 9110 field name. */
+function isHeaderName(name) {
+	return typeof name === "string" && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u.test(name);
+}
+/**
+* DSH-Android (patch 18). The opaque value of a route's session header: the first 32 hex digits of
+* sha256 over a fixed tag, the route and the harness session id (stable for one session, unlinkable
+* to the session id, different per route); a fresh random id when the request belongs to no session.
+*/
+function sessionToken(route, sessionId) {
+	if (sessionId === void 0 || sessionId === null || String(sessionId) === "") return randomUUID().replaceAll("-", "");
+	return createHash("sha256").update(`dsh-android/session-header/v1\0${route}\0${String(sessionId)}`).digest("hex").slice(0, 32);
+}
+/**
+* DSH-Android (patch 18). Final request headers of one model call: the route's headers (lower-cased;
+* a declared header replaces the harness default of the same name, case-insensitively), the route's
+* secret headers (never replacing the credential's own authorization / x-api-key), the route's
+* User-Agent product token in front of the harness one (unless a header declares its own), and the
+* session header.
+*/
+function routeHeaders(headers, profile, sessionId, secretHeaders = {}) {
+	const out = {};
+	for (const [name, value] of Object.entries(headers)) out[name.toLowerCase()] = value;
+	let declaredAgent = Object.keys(profile.headers ?? {}).some((name) => name.toLowerCase() === "user-agent");
+	for (const [name, value] of Object.entries(secretHeaders)) {
+		const key = name.toLowerCase();
+		if ((key === "authorization" || key === "x-api-key") && out[key] !== void 0) continue;
+		if (key === "user-agent") declaredAgent = true;
+		out[key] = value;
+	}
+	if (!declaredAgent && profile.userAgent !== void 0) out["user-agent"] = `${profile.userAgent} ${out["user-agent"] ?? ""}`.trim();
+	if (profile.sessionHeader !== void 0) out[profile.sessionHeader.toLowerCase()] = sessionToken(profile.provider, sessionId);
+	return out;
+}
+/**
+* DSH-Android (patch 16). A 404 names its status and, when the base URL is a bare origin, the
+* missing version segment: `https://integrate.api.nvidia.com` + `/chat/completions` is a 404,
+* `http://…/v1/chat/completions` is the endpoint. The model request itself keeps the configured base.
+*/
+function notFoundMessage(original, baseURL) {
+	const url = typeof baseURL === "string" ? URL.parse(baseURL) : null;
+	const origin = url === null ? "" : url.origin;
+	const own = original === "llm-service-lite: provider request failed (404)" || /^HTTP 404(?: Not Found)?$/u.test(original.trim()) || original.trim() === "" ? "" : `: ${redactUrls(original).replace(/\s+/gu, " ").trim().slice(0, 300)}`;
+	const bare = url !== null && url.pathname.replace(/\/+$/u, "") === "";
+	const hint = bare ? `; the base URL has no path, and OpenAI-compatible APIs usually live under /v1: try ${origin}/v1` : "; check the base URL and the model id";
+	return `llm-service-lite: HTTP 404 Not Found from ${origin === "" ? "the provider" : origin}${own}${hint}`;
+}
+/**
+* DSH-Android (patch 16). A failure of the fetch itself: undici's `TypeError('fetch failed')`
+* (connect, DNS, TLS, redirect refusal; the cause says which), or a TypeError whose cause chain
+* carries a coded network error (e.g. `terminated` <- `UND_ERR_SOCKET` while reading a body).
+*/
+function isNetworkFailure(error) {
+	if (!(error instanceof TypeError)) return false;
+	if (error.message === "fetch failed") return true;
+	const root = transportRootCause(error);
+	return root !== void 0 && root !== error && typeof root.code === "string" && root.code !== "";
+}
+/** DSH-Android (patch 16). An uncoded language error: a programming / protocol mismatch, not I/O. */
+function isParseFailure(error) {
+	if (!(error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError)) return false;
+	return !(typeof error.code === "string" && error.code !== "");
+}
+/** DSH-Android (patch 16). `Name: message` of a thrown value, one line, URLs reduced to their origin. */
+function errorText(error) {
+	const name = typeof error?.name === "string" && error.name !== "" ? error.name : typeof error;
+	const message = typeof error?.message === "string" ? redactUrls(error.message).replace(/\s+/gu, " ").trim().slice(0, 200) : String(error).slice(0, 200);
+	return message === "" ? name : `${name}: ${message}`;
+}
+/**
+* DSH-Android (patch 14). Codes a bare (non-TypeError) throw may carry and still count as a
+* transient network failure. ENOTFOUND and certificate errors are deliberately absent: they do not
+* heal by repeating the request. (undici wraps every fetch failure in a TypeError, which stays
+* TRANSPORT whatever its cause.)
+*/
+const TRANSPORT_RETRYABLE_CODES = [
+	"ECONNRESET",
+	"ECONNREFUSED",
+	"ETIMEDOUT",
+	"EAI_AGAIN",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+	"ENETDOWN",
+	"EPIPE",
+	"ECONNABORTED",
+	"UND_ERR_SOCKET",
+	"UND_ERR_CONNECT_TIMEOUT",
+	"UND_ERR_HEADERS_TIMEOUT",
+	"UND_ERR_BODY_TIMEOUT"
 ];
-/** Sampling parameters that become request defaults, and the field each feeds. */
-const SAMPLING_DEFAULTS = {
-	temperature: "temperature",
-	top_p: "topP",
-	top_k: "topK"
+/** Short English gloss per root-cause code (the app maps the code itself to a localized hint). */
+const TRANSPORT_CAUSE_TEXT = {
+	ECONNREFUSED: "connection refused",
+	ECONNRESET: "connection reset",
+	ECONNABORTED: "connection aborted",
+	EPIPE: "connection closed",
+	ETIMEDOUT: "connect timed out",
+	UND_ERR_CONNECT_TIMEOUT: "connect timed out",
+	UND_ERR_HEADERS_TIMEOUT: "no response headers in time",
+	UND_ERR_BODY_TIMEOUT: "response body stalled",
+	UND_ERR_SOCKET: "socket closed",
+	EHOSTUNREACH: "host unreachable",
+	ENETUNREACH: "network unreachable",
+	ENETDOWN: "network down",
+	ENOTFOUND: "DNS lookup failed",
+	EAI_AGAIN: "DNS lookup timed out",
+	EAI_NODATA: "DNS lookup failed",
+	EAI_NONAME: "DNS lookup failed"
 };
-/** Official compat flags that state a mid-history capability this adapter declares. */
-const COMPAT_CAPABILITIES = {
-	supportsMidConvoSystemMessages: "systemPromptUpdate",
-	supportsMidConvoToolAdditions: "toolUpdate"
-};
-/** Entry fields the conversion reads; every other field is reported as not carried. */
-const KNOWN_ENTRY_FIELDS = /* @__PURE__ */ new Set([
-	"id",
-	"name",
-	"api",
-	"provider",
-	"baseUrl",
-	"type",
-	"input",
-	"reasoning",
-	"thinkingLevelMap",
-	"contextWindow",
-	"maxTokens",
-	"headers",
-	"samplingParams",
-	"compat"
-]);
-/** Whether a value is a plain object, which is what every official node must be. */
-function isPlainObject(value) {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-/** Read one string field of an official entry, or undefined when it states none. */
-function officialString(entry, field) {
-	const value = entry[field];
-	return typeof value === "string" ? value : void 0;
-}
-/** Read one finite number field of an official entry, or undefined when it states none. */
-function officialNumber(entry, field) {
-	const value = entry[field];
-	return typeof value === "number" && Number.isFinite(value) ? value : void 0;
-}
+const TLS_CAUSE = /^(?:ERR_TLS_|ERR_SSL_|CERT_|UNABLE_TO_|DEPTH_ZERO_|SELF_SIGNED_|HOSTNAME_MISMATCH|ERR_OSSL_)/u;
 /**
-* The input modalities one official entry declares, with every value this
-* adapter does not carry reported by name.
-* @param entry - official entry.
-* @param report - diagnostic sink.
-* @returns declared modalities, empty when the entry states none this adapter carries.
+* The innermost coded error of a transport failure: undici nests `TypeError('fetch failed')` ->
+* `cause` (an `Error` with `code`, `address`, `port`; or an `AggregateError` of per-address
+* attempts). Falls back to the innermost error with a message.
 */
-function officialModalities(entry, report) {
-	const declared = entry["input"];
-	if (declared === void 0) return [];
-	if (!Array.isArray(declared)) return [];
-	const modalities = [];
-	for (const value of declared) {
-		if (value === "text" || value === "image") {
-			if (!modalities.includes(value)) modalities.push(value);
-			continue;
+function transportRootCause(error) {
+	let coded;
+	let last;
+	const seen = /* @__PURE__ */ new Set();
+	const visit = (value, depth) => {
+		if (typeof value !== "object" || value === null || seen.has(value) || depth > 8) return;
+		seen.add(value);
+		if (depth > 0 && typeof value.message === "string" && value.message !== "") last = value;
+		if (typeof value.code === "string" && value.code !== "" && !value.code.startsWith("ERR_INVALID_ARG")) coded = value;
+		if (Array.isArray(value.errors)) for (const inner of value.errors) {
+			const before = coded;
+			visit(inner, depth + 1);
+			if (coded !== before) break;
 		}
-		report(`input modality "${String(value)}" is not carried`);
-	}
-	return modalities;
+		visit(value.cause, depth + 1);
+	};
+	visit(error, 0);
+	return coded ?? last;
+}
+/** Paths, queries and credentials never leave the adapter: URLs in a cause message become their origin. */
+function redactUrls(text) {
+	return text.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s'"<>]+/giu, (url) => URL.parse(url)?.origin ?? "<url>");
 }
 /**
-* The reasoning selector one official entry declares: the levels its thinking
-* map spells, and whether its endpoint can turn thinking off.
-* @param entry - official entry.
-* @returns declared effort levels and accepted thinking modes.
-*/
-function officialThinking(entry) {
-	if (entry["reasoning"] !== true) return {
-		effort: [],
-		thinking: []
-	};
-	const map = entry["thinkingLevelMap"];
-	const levels = isPlainObject(map) ? map : {};
-	return {
-		effort: LEVELS_FROM_OFFICIAL.filter((level) => typeof levels[level] === "string"),
-		thinking: levels["off"] === null ? ["enabled"] : ["enabled", "disabled"]
-	};
-}
-/**
-* The request defaults one official entry declares, from the sampling
-* parameters the two OpenAI-compatible protocols merge into their body.
-* @param entry - official entry.
-* @param report - diagnostic sink.
-* @returns declared defaults, absent fields omitted.
-*/
-function officialDefaults(entry, report) {
-	const sampling = entry["samplingParams"];
-	if (sampling === void 0) return void 0;
-	if (!isPlainObject(sampling)) return void 0;
-	const defaults = {};
-	for (const [key, value] of Object.entries(sampling)) {
-		const field = SAMPLING_DEFAULTS[key];
-		if (field === void 0 || typeof value !== "number" || !Number.isFinite(value)) {
-			report(`sampling parameter "${key}" is not carried; only temperature, top_p, and top_k map onto a model's defaults`);
-			continue;
-		}
-		defaults[field] = value;
-	}
-	return Object.keys(defaults).length === 0 ? void 0 : defaults;
-}
-/**
-* One official chat entry as this adapter's model profile.
-* @param entry - official entry.
-* @param id - model id, from the entry or its catalog key.
-* @param interfaceType - protocol the converted route speaks.
-* @param report - diagnostic sink.
-* @returns the model profile the entry converts into.
-* @throws Error when the entry names no usable model id.
-*/
-function officialModel(entry, id, interfaceType, report) {
-	if (id.length === 0) throw new Error("an official chat entry names no model id");
-	const anthropic = interfaceType === "anthropic-messages";
-	const { effort, thinking } = officialThinking(entry);
-	const modalities = officialModalities(entry, report);
-	const defaults = anthropic ? void 0 : officialDefaults(entry, report);
-	if (anthropic && entry["samplingParams"] !== void 0) report("sampling parameters are not carried on anthropic-messages; that protocol ignores them");
-	const compat = entry["compat"];
-	let systemPromptUpdate;
-	let toolUpdate;
-	if (isPlainObject(compat)) for (const [flag, value] of Object.entries(compat)) {
-		const capability = COMPAT_CAPABILITIES[flag];
-		if (capability === void 0) {
-			if (value === false || value === void 0) continue;
-			report(`compat flag "${flag}" is not carried; declare the capability on the profile`);
-			continue;
-		}
-		if (value !== true) continue;
-		if (!anthropic) {
-			report(`compat flag "${flag}" is not carried; declare the capability on the profile`);
-			continue;
-		}
-		if (capability === "systemPromptUpdate") systemPromptUpdate = "in-history";
-		if (capability === "toolUpdate") toolUpdate = "addition-only";
-	}
-	const name = officialString(entry, "name");
-	const contextWindow = officialNumber(entry, "contextWindow");
-	const maxTokens = officialNumber(entry, "maxTokens");
-	const capabilities = {
-		...modalities.length === 0 ? {} : { modalities },
-		...effort.length === 0 ? {} : { effort },
-		...thinking.length === 0 ? {} : { thinking },
-		...systemPromptUpdate === void 0 ? {} : { systemPromptUpdate },
-		...toolUpdate === void 0 ? {} : { toolUpdate }
-	};
-	return {
-		id,
-		...name === void 0 ? {} : { name },
-		...contextWindow === void 0 ? {} : { contextWindow },
-		...maxTokens === void 0 ? {} : { maxTokens },
-		...Object.keys(capabilities).length === 0 ? {} : { capabilities },
-		...defaults === void 0 ? {} : { defaults }
-	};
-}
-/**
-* Convert one official provider file into this adapter's own profile facts.
+* One-line root cause of a transport failure plus the target `host:port`, e.g.
+* `ECONNREFUSED 192.168.1.5:8080 (connection refused)`. Never the API key or full URL.
 *
-* The conversion is total for the fields it understands and explicit about
-* the rest: it returns the profile plus one diagnostic line per official
-* field it could not carry, and it throws only when the file describes
-* something no single route can be — an unknown protocol, entries that
-* disagree about the protocol or the endpoint, or no chat model at all.
-*
-* @param source - parsed official file content, one provider's catalog.
-* @param route - route name the profile will serve under, for diagnostics.
-* @returns the converted profile facts and the conversion's diagnostics.
-* @throws Error when the file cannot become one route profile.
+* @param error - the thrown value.
+* @param baseURL - the route's endpoint, for the target when the cause carries no address.
+* @returns the description, or "" when nothing useful is known.
 */
-function convertOfficialProvider(source, route) {
-	const prefix = `llm-service-lite: provider "${route}" catalog`;
-	if (!isPlainObject(source)) throw new Error(`${prefix} is not an object; an official provider file is one API-keyed map`);
-	const counted = /* @__PURE__ */ new Map();
-	const report = (message) => {
-		counted.set(message, (counted.get(message) ?? 0) + 1);
-	};
-	const models = [];
-	const apis = /* @__PURE__ */ new Set();
-	const baseURLs = /* @__PURE__ */ new Set();
-	const headerSets = /* @__PURE__ */ new Set();
-	for (const [api, group] of Object.entries(source)) {
-		if (!isPlainObject(group)) throw new Error(`${prefix} group "${api}" is not an object`);
-		for (const [key, raw] of Object.entries(group)) {
-			if (!isPlainObject(raw)) throw new Error(`${prefix} entry "${key}" is not an object`);
-			const entry = raw;
-			const type = officialString(entry, "type") ?? key.split(":", 1)[0];
-			if (type !== OFFICIAL_CHAT_TYPE) {
-				report(`entry "${key}" is a ${type} model, which this adapter does not serve`);
-				continue;
-			}
-			const officialApi = officialString(entry, "api") ?? api;
-			if (OFFICIAL_APIS[officialApi] === void 0) throw new Error(`${prefix} names api "${officialApi}", which this adapter does not serve; it serves ${Object.keys(OFFICIAL_APIS).join(", ")}`);
-			apis.add(officialApi);
-			const baseUrl = officialString(entry, "baseUrl");
-			if (baseUrl !== void 0) baseURLs.add(baseUrl);
-			const headers = entry["headers"];
-			if (isPlainObject(headers)) headerSets.add(JSON.stringify(headers));
-			for (const field of Object.keys(entry)) if (!KNOWN_ENTRY_FIELDS.has(field)) report(`field "${field}" is not carried`);
-			const id = officialString(entry, "id") ?? key.slice(key.indexOf(":") + 1);
-			models.push(officialModel(entry, id, OFFICIAL_APIS[officialApi], report));
-		}
+function describeTransportCause(error, baseURL) {
+	const root = transportRootCause(error);
+	const code = typeof root?.code === "string" ? root.code : "";
+	let target = "";
+	const url = typeof baseURL === "string" ? URL.parse(baseURL) : null;
+	if (url !== null && url.hostname !== "") target = `${url.hostname}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
+	else if (typeof root?.address === "string") target = `${root.address.includes(":") ? `[${root.address}]` : root.address}${root.port === void 0 ? "" : `:${root.port}`}`;
+	// DSH-Android (patch 24): the address actually refused when it is not the endpoint's own, e.g. the
+	// proxy every request goes through, so "ollama.com:443" is not blamed for a dead local proxy.
+	if (url !== null && url.hostname !== "" && typeof root?.address === "string" && root.port !== void 0 && root.address !== url.hostname.replace(/^\[|\]$/gu, "")) {
+		const at = `${root.address.includes(":") ? `[${root.address}]` : root.address}:${root.port}`;
+		const targetHost = url.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+		const isLoopback = targetHost === "localhost" || targetHost === "::1" || targetHost.startsWith("127.");
+		const proxy = URL.parse((url.protocol === "http:" ? process.env.HTTP_PROXY ?? process.env.http_proxy : process.env.HTTPS_PROXY ?? process.env.https_proxy) ?? "");
+		const proxyHost = proxy?.hostname.replace(/^\[|\]$/gu, "") ?? "";
+		const proxyIsIp = proxyHost.includes(":") || /^[\d.]+$/u.test(proxyHost);
+		const viaProxy = !isLoopback && proxy !== null && String(root.port) === (proxy.port || (proxy.protocol === "https:" ? "443" : "80")) && (proxyHost === root.address || !proxyIsIp);
+		target += viaProxy ? ` via proxy ${at}` : ` at ${at}`;
 	}
-	if (apis.size > 1) throw new Error(`${prefix} mixes apis ${[...apis].sort().join(" and ")}; one route serves one protocol, so convert it into one profile per protocol`);
-	const [onlyApi] = [...apis];
-	if (onlyApi === void 0 || models.length === 0) throw new Error(`${prefix} carries no chat model this adapter serves`);
-	if (baseURLs.size > 1) throw new Error(`${prefix} names ${baseURLs.size} endpoints across its models; one route serves one baseURL`);
-	if (headerSets.size > 1) report("models declare different headers, which one route cannot carry");
-	const headers = headerSets.size === 1 ? JSON.parse([...headerSets][0]) : void 0;
-	return {
-		profile: {
-			interfaceType: OFFICIAL_APIS[onlyApi],
-			...baseURLs.size === 0 ? {} : { baseURL: [...baseURLs][0] },
-			...headers === void 0 ? {} : { headers },
-			models
-		},
-		diagnostics: [...counted].map(([message, count]) => count === 1 ? `${prefix} ${message}` : `${prefix} ${message} (${count} models)`)
-	};
+	const own = typeof root?.message === "string" ? redactUrls(root.message).replace(/\s+/gu, " ").trim().slice(0, 200) : "";
+	// DSH-Android (patch 16): a failure with no coded or described cause still names itself
+	// (`TypeError: fetch failed`), so the user never gets a bare host:port and nothing else.
+	const fallback = root === void 0 && typeof error === "object" && error !== null ? errorText(error) : "";
+	const text = TRANSPORT_CAUSE_TEXT[code] ?? (TLS_CAUSE.test(code) ? `TLS certificate rejected: ${own}` : own || fallback);
+	return [code, target, text === "" || text === code ? "" : `(${text})`].filter((part) => part !== "").join(" ");
 }
+/**
+* DSH-Android (patches 14/16/24): classify a transport-level throw that never produced an HTTP
+* status, naming the root cause and target. Kept as an exported helper for tests and for
+* translateFailure, which delegates llm-api's TRANSPORT failures here.
+*/
+function classifyTransport(error, aborted, baseURL) {
+	if (error instanceof LlmError) return error;
+	if (aborted) return new LlmError("llm-service-lite: request aborted", "ABORTED", { cause: error });
+	const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+	const detail = describeTransportCause(error, baseURL);
+	const suffix = detail === "" ? "" : `: ${detail}`;
+	// DSH-Android (patch 16): only a fetch-level failure is a network error. Any other TypeError
+	// (or RangeError / SyntaxError) was thrown while translating a response that did arrive, i.e.
+	// the provider sent a shape this adapter does not handle; retrying cannot help.
+	if (isNetworkFailure(error) || TRANSPORT_RETRYABLE_CODES.includes(code)) return new LlmError(`llm-service-lite: provider transport failed${suffix}`, "TRANSPORT", { cause: error });
+	if (isParseFailure(error)) return new LlmError(`llm-service-lite: could not parse the provider's response: ${errorText(error)}`, "MALFORMED_RESPONSE", { cause: error });
+	return new LlmError(`llm-service-lite: provider request failed${suffix}`, "UNKNOWN", { cause: error });
+}
+/**
+* Classify one failure by the status, code, and message the library reported.
+* @param status - HTTP status the provider returned, when the failure carried one.
+* @param code - the library's own code.
+* @param detail - the library's message, which usually contains the provider's own.
+* @returns the harness code.
+*/
+function codeOf(status, code, detail) {
+	switch (code) {
+		case "RATE_LIMITED": return "RATE_LIMIT";
+		case "QUOTA_EXHAUSTED": return "QUOTA";
+		case "INVALID_TOOL_ARGUMENTS": return "INVALID_TOOL_ARGUMENTS";
+	}
+	if (isQuotaExceededError(detail) || PROVIDER_QUOTA_EXHAUSTED.test(detail) || PROVIDER_QUOTA_EXHAUSTED_EXTRA.test(detail) || status === 402) return "QUOTA";
+	if (isModelUnavailable(detail, status)) return MODEL_NOT_AVAILABLE_CODE;
+	if (status === 401 || status === 403) return "AUTH";
+	if (isContextWindowExceededError(detail) || PROVIDER_CONTEXT_OVERFLOW.test(detail)) return "CONTEXT_WINDOW_EXCEEDED";
+	// DSH-Android: mid-stream provider error events arrive without an HTTP status; keep the old
+	// SERVER classification (retryable/upstream failure) for these recognizable gateway messages.
+	if (status === void 0 && /CUDA out of memory|Provider disconnected unexpectedly|provider disconnected|network_error|overloaded/iu.test(detail)) return "SERVER";
+	if (status === 408 || status === 502 || status === 504) return "TRANSPORT";
+	if (status === 429) return "RATE_LIMIT";
+	if (status !== void 0 && status >= 500) return "SERVER";
+	if (status === 400 || status === 404 || status === 409 || status === 413 || status === 422) return "INVALID_REQUEST";
+	if (status !== void 0) return `HTTP_${status}`;
+	switch (code) {
+		case "ABORTED": return "ABORTED";
+		case "MISSING_CREDENTIAL": return "MISSING_CREDENTIAL";
+		case "INVALID_CONFIG": return "INVALID_CONFIG";
+		case "UNKNOWN_MODEL": return "UNKNOWN_MODEL";
+		case "EMPTY_RESPONSE": return "EMPTY_RESPONSE";
+		case "UNSUPPORTED_FEATURE": return "UNSUPPORTED_OPTION";
+		case "QUOTA": return "QUOTA";
+		case "CONTEXT_WINDOW_EXCEEDED": return "CONTEXT_WINDOW_EXCEEDED";
+		case "TRANSPORT": return "TRANSPORT";
+	}
+	if (/rate[_-]?limit|too many requests/iu.test(detail)) return "RATE_LIMIT";
+	if (/authentication|permission|unauthor/iu.test(detail)) return "AUTH";
+	if (/invalid[_-]?request|bad request/iu.test(detail)) return "INVALID_REQUEST";
+	return code === "INVALID_REQUEST" ? "INVALID_REQUEST" : "UNKNOWN";
+}
+/**
+* Redact credential-shaped spans from one diagnostic before it leaves the
+* plugin: an upstream error body sometimes echoes the request headers or a
+* token fragment, and a failure message is logged and shown in the UI.
+* @param message - the raw diagnostic.
+* @returns the diagnostic with token-shaped spans replaced.
+*/
+function redactSecrets(message) {
+	return message.replace(/\b(authorization|x-api-key|api[_-]?key|x-goog-api-key)\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?[^\s,;]+/giu, "$1: [redacted]").replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/giu, "$1 [redacted]").replace(/[A-Za-z0-9+/]{40,}={0,2}/gu, "[redacted]");
+}
+/**
+* Rewrite one failure in the harness vocabulary.
+*
+* A cause that is already an `LlmError` passes through unchanged: the harness
+* raised it (a missing credential, an image budget refusal) and re-wrapping it
+* would replace a routed code with a guess. Everything else is rebuilt with the
+* provider's status and retry hint carried across, so a recovery policy can
+* still honour them.
+*
+* @param error - whatever a call or stream raised.
+* @param provider - route name, prefixed to the message when the library did not name one.
+* @param aborted - whether the caller's own signal was aborted.
+* @returns the failure as the harness sees it.
+*/
+function translateFailure(error, provider, aborted = false, baseURL) {
+	if (error instanceof LlmError) return error;
+	if (aborted) return new LlmError(`llm-service-lite: request to provider "${provider ?? "unknown"}" was aborted`, "ABORTED", { cause: error });
+	if (isLLMError(error)) {
+		const options = { cause: error };
+		if (error.status !== void 0) options.status = error.status;
+		if (error.retryAfterMs !== void 0) options.providerRetryAfterMs = error.retryAfterMs;
+		const route = error.provider ?? provider ?? "unknown";
+		// DSH-Android (patches 14/16/24): a fetch-level failure names its root cause and target.
+		if (error.code === "TRANSPORT" && error.cause !== void 0 && (error.cause instanceof TypeError || typeof error.cause?.code === "string" && error.cause.code !== "")) {
+			const legacy = classifyTransport(error.cause, false, baseURL);
+			if (legacy.code === "TRANSPORT" || legacy.code === "UNKNOWN" || legacy.code === "MALFORMED_RESPONSE") return legacy;
+		}
+		// DSH-Android (patch 17): LM Studio answers a wrong endpoint with HTTP 200 + {"error":"Unexpected endpoint
+		// or method..."}; llm-api surfaces that as a status-less transport failure. Name it as the 404 the
+		// user can act on (the /v1 hint comes from notFoundMessage for a bare-origin base URL).
+		if (/Unexpected endpoint or method/iu.test(error.message)) {
+			return new LlmError(notFoundMessage(error.message, baseURL), "INVALID_REQUEST", { ...options, status: 404 });
+		}
+		// DSH-Android (patch 18): the key is fine, the account may not use this model (未开通 / no access).
+		if (isModelUnavailable(error.message, error.status) && !(isQuotaExceededError(error.message) || PROVIDER_QUOTA_EXHAUSTED_EXTRA.test(error.message))) return new LlmError(modelUnavailableMessage(error.model, error.message), MODEL_NOT_AVAILABLE_CODE, options);
+		// DSH-Android (patch 16): a 404 names its status and, for a bare-origin base URL, the missing /v1.
+		if (error.status === 404) return new LlmError(notFoundMessage(error.message, baseURL), codeOf(error.status, error.code, error.message), options);
+		return new LlmError(`llm-service-lite: provider "${route}": ${redactSecrets(error.message)}`, codeOf(error.status, error.code, error.message), options);
+	}
+	return new LlmError(`llm-service-lite: provider "${provider ?? "unknown"}" failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}`, "UNKNOWN", { cause: error });
+}
+/**
+* One failure the library reported in-band, as the harness reads it.
+*
+* A stream that ends on an `error` event did not throw, so the failure is the
+* event's own object; this is the same translation the thrown path uses.
+*
+* @param error - the failure carried by the event.
+* @param provider - route name, prefixed to the message.
+* @returns the failure as the harness sees it.
+*/
+function failureOf(error, provider, baseURL) {
+	return translateFailure(error, provider, false, baseURL);
+}
+//#endregion
+//#region lib/types/model-defaults.generated.js
+/** The preset this table was read from, for the note a configuration surface shows. */
+const LIBRARY_PRESET_SOURCE = "@snnh/llm-api/presets/mainstream-2026-12.config.yaml";
+/** The date the preset says its own facts were checked against the vendors. */
+const LIBRARY_PRESET_CHECKED = "2026-12-12";
+/** Every family the preset declares, in preset order. */
+const LIBRARY_FAMILY_DEFAULTS = [
+	{
+		family: "deepseek-v4",
+		match: ["deepseek-v4"],
+		contextWindow: 1e6,
+		maxTokens: 384e3,
+		modalities: ["text"]
+	},
+	{
+		family: "deepseek-responses",
+		match: ["deepseek-flash"],
+		contextWindow: 1e6,
+		maxTokens: 384e3,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "deepseek-anthropic",
+		match: ["deepseek-flash-anthropic", "deepseek-v4-pro-anthropic"],
+		contextWindow: 1e6,
+		maxTokens: 384e3,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "deepseek-reasoner",
+		match: ["deepseek-reasoner"],
+		contextWindow: 128e3,
+		maxTokens: 65536
+	},
+	{
+		family: "qwen3.8",
+		match: ["qwen3.8", "qwen-flash"],
+		contextWindow: 1e6,
+		maxTokens: 65536,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "qwen3.7",
+		match: ["qwen3.7"],
+		contextWindow: 1e6,
+		maxTokens: 65536,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "qwen-coder",
+		match: ["qwen3-coder"],
+		contextWindow: 1e6,
+		maxTokens: 65536
+	},
+	{
+		family: "glm-5.3",
+		match: ["glm-5.3"],
+		contextWindow: 1e6,
+		maxTokens: 128e3
+	},
+	{
+		family: "glm-5.2",
+		match: ["glm-5.2"],
+		contextWindow: 1e6,
+		maxTokens: 128e3
+	},
+	{
+		family: "glm-5",
+		match: ["glm-5", "glm-4"],
+		contextWindow: 1e6,
+		maxTokens: 128e3
+	},
+	{
+		family: "kimi-k3",
+		match: ["kimi-k3"],
+		contextWindow: 1e6,
+		maxTokens: 128e3,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "kimi-k2.7",
+		match: ["kimi-k2.7"],
+		contextWindow: 256e3,
+		maxTokens: 65536,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "kimi-k2.6",
+		match: ["kimi-k2.6"],
+		contextWindow: 256e3,
+		maxTokens: 65536,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "kimi-for-coding",
+		match: ["kimi-for-coding"],
+		contextWindow: 256e3,
+		maxTokens: 65536
+	},
+	{
+		family: "minimax-m3.1",
+		match: ["MiniMax-M3.1"],
+		contextWindow: 1e6,
+		maxTokens: 128e3,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "minimax-m3",
+		match: ["MiniMax-M3"],
+		contextWindow: 1e6,
+		maxTokens: 128e3,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "minimax-m2",
+		match: ["MiniMax-M2"],
+		contextWindow: 256e3,
+		maxTokens: 65536,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "minimax-m4",
+		match: ["MiniMax-M4"],
+		contextWindow: 1e6,
+		maxTokens: 262144,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "minimax-m4-openai",
+		match: ["MiniMax-M4-openai"],
+		contextWindow: 1e6,
+		maxTokens: 262144,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "minimax-m4-responses",
+		match: ["MiniMax-M4-responses"],
+		contextWindow: 1e6,
+		maxTokens: 262144,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "ernie-5.5",
+		match: ["ernie-5.5-flash-preview", "ernie-5.5"],
+		contextWindow: 1e6,
+		maxTokens: 1e6,
+		modalities: ["text"]
+	},
+	{
+		family: "ernie-light-dt",
+		match: ["ernie-light-dt"],
+		contextWindow: 1e6,
+		maxTokens: 131072,
+		modalities: ["text"]
+	},
+	{
+		family: "ernie-4.5-vl",
+		match: ["ernie-4.5"],
+		contextWindow: 256e3,
+		maxTokens: 65536,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "hunyuan",
+		match: [
+			"hy3",
+			"hy4",
+			"hunyuan"
+		],
+		contextWindow: 256e3,
+		maxTokens: 65536,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "doubao",
+		match: [
+			"doubao-seed-2-1",
+			"doubao-seed-2-0-lite-260428",
+			"doubao-seed-2-0-mini-260428",
+			"doubao-seed-character",
+			"doubao-seed-evolving"
+		],
+		contextWindow: 256e3,
+		maxTokens: 65536,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "stepfun",
+		match: ["step-"],
+		contextWindow: 256e3,
+		maxTokens: 65536
+	},
+	{
+		family: "gpt-6.3",
+		match: ["gpt-6.3"],
+		contextWindow: 105e4,
+		maxTokens: 128e3,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "gpt-6",
+		match: ["gpt-6"],
+		contextWindow: 105e4,
+		maxTokens: 128e3,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "gpt-6.2",
+		match: ["gpt-6.2"],
+		contextWindow: 105e4,
+		maxTokens: 128e3,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "gpt-5",
+		match: [
+			"^gpt-5\\.2(?:-pro)?$",
+			"^gpt-5\\.4(?:-(?:mini|pro))?$",
+			"^gpt-5\\.5(?:-pro)?$",
+			"^gpt-5\\.6(?:-(?:luna|sol|terra))?$"
+		],
+		contextWindow: 4e5,
+		maxTokens: 128e3,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "claude-5",
+		match: [
+			"claude-opus-5",
+			"claude-sonnet-5",
+			"claude-haiku-5",
+			"claude-fable-5",
+			"claude-mythos-5",
+			"claude-opus-4-8",
+			"claude-opus-4-7",
+			"claude-opus-4-6",
+			"claude-sonnet-4-6",
+			"claude-haiku-4-5"
+		],
+		contextWindow: 1e6,
+		maxTokens: 128e3,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "gemini-4",
+		match: ["gemini-4"],
+		contextWindow: 1048576,
+		maxTokens: 65536,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "gemini-3.8",
+		match: ["gemini-3.8"],
+		contextWindow: 1e6,
+		maxTokens: 65536,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "grok",
+		match: ["grok-"],
+		contextWindow: 5e5,
+		maxTokens: 65536,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "mistral",
+		match: ["mistral-", "magistral-"],
+		contextWindow: 1e6,
+		maxTokens: 65536,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "or-anthropic",
+		match: ["anthropic/"],
+		contextWindow: 1e6,
+		maxTokens: 128e3,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "or-openai",
+		match: ["openai/"],
+		contextWindow: 4e5,
+		maxTokens: 128e3,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "or-google",
+		match: ["google/"],
+		contextWindow: 1048576,
+		maxTokens: 65536,
+		modalities: [
+			"text",
+			"image",
+			"video"
+		]
+	},
+	{
+		family: "or-chinese",
+		match: [
+			"deepseek/",
+			"qwen/",
+			"moonshotai/",
+			"z-ai/",
+			"minimax/"
+		],
+		contextWindow: 256e3,
+		maxTokens: 65536,
+		modalities: ["text", "image"]
+	},
+	{
+		family: "ollama-local",
+		match: ["ollama/"],
+		contextWindow: 131072,
+		maxTokens: 8192
+	}
+];
+//#endregion
+//#region lib/types/model-defaults.js
+/**
+* Per-family model defaults.
+*
+* A profile that names a model the user adopted by hand — no catalog to read
+* — otherwise gets an adapter's most conservative guess about what that
+* endpoint accepts. This table fills the gap with researched facts about the
+* mainstream families, so a bare `models: [{ id: deepseek-v4-flash }]` is
+* usable without restating what the family already implies.
+*
+* Four rules govern every entry:
+*
+* 1. **A profile always wins.** These are defaults, not capabilities: a
+*    profile field that states an answer keeps it, and the table only fills
+*    what the profile left open. Editing this file never changes a model the
+*    user described.
+* 2. **Nothing is invented.** Every entry records where it came from — the
+*    model owner's own API documentation, or the official catalog snapshot of
+*    2026-10-10 that the harness ships. A family whose wire spelling is
+*    unconfirmed carries no entry rather than a guess.
+* 3. **Only the owner's deployment counts.** An open-weight model's parameters
+*    are the ones the model's own platform documents; what a reseller,
+*    aggregator, or gateway requires of the same model id is never a source,
+*    and a family whose owner documents nothing is left without an entry.
+* 4. **Sampling is never defaulted.** `temperature` / `top_p` / `top_k` stay
+*    unset: vendors disagree about their reachable ranges under thinking, and
+*    an invented value is worse than the endpoint's own default.
+*
+* Editing: append or reorder {@link MODEL_DEFAULT_RULES}. Rules are matched
+* top-down against the lowercased model id and the first hit wins, so a
+* specific rule must precede the general rule of its family.
+*
+* Below the hand-written table sits the library's own one. `@snnh/llm-api`
+* ships a preset describing the mainstream families it is configured with, and
+* `build/generate-family-defaults.mjs` reduces it into
+* {@link LIBRARY_FAMILY_DEFAULTS} — a committed, regenerable table rather than
+* a second copy that drifts. That layer answers only for what this file has no
+* entry for, and carries only protocol-neutral facts (context, output, input
+* modalities): the preset spells thinking knobs for the wire its provider
+* speaks, and lists the same model under several.
+*
+* @module dsh-llm-service-lite/model-defaults
+*/
+/**
+* Output cap sent on the Anthropic Messages wire for a model no rule matches.
+* The protocol requires the field, so silence is not an option; 64k is the
+* largest value every current Anthropic-compatible endpoint accepts.
+*/
+const ANTHROPIC_FALLBACK_MAX_TOKENS = 65536;
 /**
 * The researched family table. Order matters: the first rule whose pattern
 * matches the lowercased model id wins, so keep specific rules above the
@@ -1014,14 +1544,62 @@ function idSpellingsOf(modelId) {
 	}
 	return spellings;
 }
+/** What one generated entry says, in the note a configuration surface shows. */
+const LIBRARY_NOTE = `${LIBRARY_PRESET_SOURCE} (checked ${LIBRARY_PRESET_CHECKED}); context, output, and input modalities only`;
+/** `RegExp` metacharacters, so a prefix pattern is read as the literal id prefix it is. */
+const REGEXP_METACHARACTERS = /[.*+?^${}()|[\]\\]/gu;
+/**
+* One pattern of the library's preset, as the rule table's own spelling.
+*
+* The library's reading is the one this reproduces: a pattern that starts with
+* `^` or ends with `$` is a regular expression, and every other pattern is a
+* model-id prefix. Model ids are compared lowercased, so the prefix is too.
+* @param pattern - one `match` entry of the preset.
+* @returns the pattern as a rule matcher.
+*/
+function matcherOf(pattern) {
+	return pattern.startsWith("^") || pattern.endsWith("$") ? new RegExp(pattern, "iu") : new RegExp(`^${pattern.toLowerCase().replaceAll(REGEXP_METACHARACTERS, "\\$&")}`, "u");
+}
+/**
+* The library's preset as rules, reduced to the facts this adapter carries.
+*
+* Nothing wire-specific crosses over: the preset states thinking knobs for the
+* provider it declares, not for this adapter's route, and those declarations
+* stay with the hand-written table.
+*/
+const LIBRARY_RULES = LIBRARY_FAMILY_DEFAULTS.map((entry) => ({
+	family: entry.family,
+	match: entry.match.map(matcherOf),
+	...entry.contextWindow === void 0 ? {} : { contextWindow: entry.contextWindow },
+	...entry.maxTokens === void 0 ? {} : { maxTokens: entry.maxTokens },
+	...entry.modalities === void 0 || entry.modalities.length === 0 ? {} : { modalities: entry.modalities },
+	note: LIBRARY_NOTE
+}));
+/**
+* Both layers in the order they are consulted: what this repository researched
+* first, then what the library's preset publishes for everything else.
+*/
+const RULES = [...MODEL_DEFAULT_RULES, ...LIBRARY_RULES];
+/**
+* Memo of resolved rules: every request resolves a model id through the rule
+* table, and a route serving ids it never enumerated would otherwise re-scan
+* every pattern per call. Bounded so an endless stream of distinct ids cannot
+* grow it without limit; clearing drops the cache rather than slowing lookups.
+*/
+const RULE_CACHE = /* @__PURE__ */ new Map();
+const RULE_CACHE_LIMIT = 512;
 /**
 * The rule that speaks for one model, or nothing when no family matches.
 * @param modelId - the model id as the profile spells it, in any provider naming.
-* @returns the first matching rule in table order.
+* @returns the first matching rule: this repository's research, then the library's preset.
 */
 function modelDefaultRuleOf(modelId) {
+	if (RULE_CACHE.has(modelId)) return RULE_CACHE.get(modelId);
 	const spellings = idSpellingsOf(modelId);
-	return MODEL_DEFAULT_RULES.find((rule) => rule.match.some((pattern) => spellings.some((id) => pattern.test(id))));
+	const rule = RULES.find((entry) => entry.match.some((pattern) => spellings.some((id) => pattern.test(id))));
+	if (RULE_CACHE.size >= RULE_CACHE_LIMIT) RULE_CACHE.clear();
+	RULE_CACHE.set(modelId, rule);
+	return rule;
 }
 /**
 * One model's researched defaults, spelled as a profile would state them.
@@ -1088,17 +1666,48 @@ function anthropicMaxTokensOf(modelId) {
 * them. `openai-chat-completions` is the broadest by far: DeepSeek, Qwen,
 * GLM, Kimi, and every self-hosted vLLM or SGLang server speak it, which is
 * why it is the default a configuration surface should offer first.
+*
+* `google-generative-ai` is Gemini's own `generateContent` wire, spelled the
+* way the harness names it on its Models page so one vocabulary covers both
+* surfaces. It is not the vendor's OpenAI-compatible mount: that endpoint is
+* an `openai-chat-completions` route, and this protocol is the native one that
+* carries thought signatures, thinking levels, and video parts.
 */
 const INTERFACE_TYPES = [
 	"openai-chat-completions",
 	"anthropic-messages",
-	"openai-responses"
+	"openai-responses",
+	"google-generative-ai"
 ];
 /**
+* The name `@snnh/llm-api` uses for each protocol this adapter serves.
+*
+* The two vocabularies differ in exactly one place: the library calls Gemini's
+* wire `gemini-generate-content`, while this adapter spells it the way the
+* harness does. The mapping lives beside the vocabulary so a request path and a
+* discovery draft translate a protocol the same way.
+*/
+const LIBRARY_INTERFACE_TYPES = {
+	"openai-chat-completions": "openai-chat-completions",
+	"anthropic-messages": "anthropic-messages",
+	"openai-responses": "openai-responses",
+	"google-generative-ai": "gemini-generate-content"
+};
+/**
 * Reasoning-effort levels a model may offer, ordered least to most expensive.
-* The level id is also its wire spelling for `openai-chat-completions`: OWC
-* sends exactly the level the user picked, so a gateway with its own
-* vocabulary declares that vocabulary as its levels.
+*
+* The list is closed. A level id is also its wire spelling for
+* `openai-chat-completions`, and the harness's selector offers exactly what a
+* model declares, so a profile names the subset its endpoint accepts — in the
+* order that endpoint escalates — from these seven and no more: a spelling
+* outside the list is refused where the profile is written, not resolved to
+* nothing at request time. A gateway whose vocabulary differs states that wire
+* field through `extraBody`; a level worth publishing for every route is added
+* here, where the type system then asks the browser mirror and the copy for it.
+*
+* A Gemini model declares the five levels its `thinkingLevel` accepts —
+* `minimal` through `xhigh` — and nothing wider: the endpoint refuses a level
+* outside that ladder.
 */
 const EFFORT_LEVELS = [
 	"minimal",
@@ -1126,6 +1735,11 @@ const THINKING_MODES = [
 * unset style — sends only the effort level. The explicit spelling of "no
 * switch" exists so an OWC-format document carries over without editing: it
 * declares the same behaviour the omitted style already gives.
+*
+* A Gemini model declares `adaptive`, which is what carries an effort as the
+* wire's `thinkingLevel` and asks for thought summaries; `fixed` sends the
+* request without an effort and keeps thoughts on, and `effort_only` sends the
+* level with no switch at all, which is what a model that always thinks wants.
 */
 const THINKING_STYLES = [
 	"thinking",
@@ -1187,11 +1801,12 @@ const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 3e5;
 const DEFAULT_CONTEXT_WINDOW = 256e3;
 /**
 * Output capacity a model the profile sizes nowhere falls back to, and the
-* number a blank capacity field shows as inherited. It matches the cap the
-* Anthropic Messages wire sends for a model no family speaks for, so the
-* displayed default and the sent one are the same number.
+* number a blank capacity field shows as inherited. It is the same constant
+* the Anthropic Messages wire falls back to for a model no family speaks for
+* (`ANTHROPIC_FALLBACK_MAX_TOKENS`), so the displayed default and the sent one
+* cannot drift apart.
 */
-const DEFAULT_MAX_TOKENS = 65536;
+const DEFAULT_MAX_TOKENS = ANTHROPIC_FALLBACK_MAX_TOKENS;
 /**
 * Accumulated base64 image payload one request may carry. The default matches
 * the official adapter's inline ceiling: beyond it a gateway that accepts the
@@ -1216,8 +1831,6 @@ const capabilities = z.object({
 	replayReasoning: z.boolean(),
 	/** Whether tool declarations may be sent to this model. */
 	tools: z.boolean(),
-	/** Whether the model answers with images of its own; refused on the protocol with no assistant image part. */
-	imageOutput: z.boolean(),
 	/** Whether the endpoint replays signed reasoning as its own encrypted item; the Responses wire requests and returns it verbatim. */
 	responsesEncryptedReplay: z.boolean(),
 	/** Whether the endpoint reads a mid-conversation system message as the effective prompt. */
@@ -1282,6 +1895,20 @@ const providerProfile = z.object({
 	apiKey: z.string().role("secret"),
 	/** Static request headers. */
 	headers: z.dict(z.string()),
+	/**
+	* DSH-Android (patch 18). Request headers whose values are secrets: header name -> credential
+	* reference, resolved per request like `apiKeyEnv`, so the value never sits in configuration.
+	*/
+	headerEnv: z.dict(z.string()),
+	/**
+	* DSH-Android (patch 18). A header carrying an opaque per-session id on every model request
+	* (e.g. OpenCode Go's `x-opencode-session`): a one-way hash of the harness session id and the
+	* route, stable across the turns of one session and different across sessions; a request with
+	* no session (model listing) gets a fresh random id.
+	*/
+	sessionHeader: z.string(),
+	/** DSH-Android (patch 18). Product token prepended to the harness User-Agent, e.g. `DSH-Android/0.2.6`. */
+	userAgent: z.string(),
 	/** Whether the route may use prompt caching. */
 	promptCaching: z.boolean(),
 	/** Whether a chat-completions request asks the endpoint to report usage in the stream. */
@@ -1319,6 +1946,264 @@ const Config = z.object({
 /** Provider profiles keyed by the route name a request selects. */
 providers: z.dict(providerProfile).default({}).volatile() });
 //#endregion
+//#region lib/types/official-catalog.js
+/**
+* Conversion of an official model-configuration file into this adapter's own
+* profile vocabulary.
+*
+* An official file — the catalog an official deployment ships as
+* `providers/data/<provider>.json` — groups its entries by API and keys each
+* model by `<type>:<id>`; this adapter serves one protocol per route and names
+* every model by its bare id. The conversion therefore materializes a route
+* profile: the API becomes `interfaceType`, `baseUrl` becomes `baseURL`, each
+* chat entry becomes a model with its capacities, input modalities, and
+* thinking levels, and a model's sampling parameters become its request
+* defaults. A field this adapter has no counterpart for is reported one by
+* one instead of guessed, so a converted profile states exactly what the
+* official file stated and nothing more.
+*
+* @module dsh-llm-service-lite/official-catalog
+*/
+/** Official API names this adapter serves, and the protocol each becomes. */
+const OFFICIAL_APIS = {
+	"openai-completions": "openai-chat-completions",
+	"openai-responses": "openai-responses",
+	"anthropic-messages": "anthropic-messages",
+	"google-generative-ai": "google-generative-ai"
+};
+/** Official model types this adapter serves; every other type is reported. */
+const OFFICIAL_CHAT_TYPE = "chat";
+/** Effort levels an official thinking map may name, in this adapter's escalation order. */
+const LEVELS_FROM_OFFICIAL = EFFORT_LEVELS;
+/** Sampling parameters that become request defaults, and the field each feeds. */
+const SAMPLING_DEFAULTS = {
+	temperature: "temperature",
+	top_p: "topP",
+	top_k: "topK"
+};
+/** Official compat flags that state a mid-history capability this adapter declares. */
+const COMPAT_CAPABILITIES = {
+	supportsMidConvoSystemMessages: "systemPromptUpdate",
+	supportsMidConvoToolAdditions: "toolUpdate"
+};
+/** Entry fields the conversion reads; every other field is reported as not carried. */
+const KNOWN_ENTRY_FIELDS = /* @__PURE__ */ new Set([
+	"id",
+	"name",
+	"api",
+	"provider",
+	"baseUrl",
+	"type",
+	"input",
+	"reasoning",
+	"thinkingLevelMap",
+	"contextWindow",
+	"maxTokens",
+	"headers",
+	"samplingParams",
+	"compat"
+]);
+/** Whether a value is a plain object, which is what every official node must be. */
+function isPlainObject(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+/** Read one string field of an official entry, or undefined when it states none. */
+function officialString(entry, field) {
+	const value = entry[field];
+	return typeof value === "string" ? value : void 0;
+}
+/** Read one finite number field of an official entry, or undefined when it states none. */
+function officialNumber(entry, field) {
+	const value = entry[field];
+	return typeof value === "number" && Number.isFinite(value) ? value : void 0;
+}
+/**
+* The input modalities one official entry declares, with every value this
+* adapter does not carry reported by name.
+* @param entry - official entry.
+* @param report - diagnostic sink.
+* @returns declared modalities, empty when the entry states none this adapter carries.
+*/
+function officialModalities(entry, report) {
+	const declared = entry["input"];
+	if (declared === void 0) return [];
+	if (!Array.isArray(declared)) return [];
+	const modalities = [];
+	for (const value of declared) {
+		if (value === "text" || value === "image") {
+			if (!modalities.includes(value)) modalities.push(value);
+			continue;
+		}
+		report(`input modality "${String(value)}" is not carried`);
+	}
+	return modalities;
+}
+/**
+* The reasoning selector one official entry declares: the levels its thinking
+* map spells, and whether its endpoint can turn thinking off.
+* @param entry - official entry.
+* @param report - diagnostic sink, for a level this adapter's vocabulary lacks.
+* @returns declared effort levels and accepted thinking modes.
+*/
+function officialThinking(entry, report) {
+	if (entry["reasoning"] !== true) return {
+		effort: [],
+		thinking: []
+	};
+	const map = entry["thinkingLevelMap"];
+	const levels = isPlainObject(map) ? map : {};
+	for (const [level, value] of Object.entries(levels)) {
+		if (level === "off" || value === null || value === void 0) continue;
+		if (LEVELS_FROM_OFFICIAL.includes(level)) continue;
+		report(`thinking level "${level}" is not carried; this adapter publishes ${LEVELS_FROM_OFFICIAL.join(", ")}`);
+	}
+	return {
+		effort: LEVELS_FROM_OFFICIAL.filter((level) => typeof levels[level] === "string"),
+		thinking: levels["off"] === null ? ["enabled"] : ["enabled", "disabled"]
+	};
+}
+/**
+* The request defaults one official entry declares, from the sampling
+* parameters the two OpenAI-compatible protocols merge into their body.
+* @param entry - official entry.
+* @param report - diagnostic sink.
+* @returns declared defaults, absent fields omitted.
+*/
+function officialDefaults(entry, report) {
+	const sampling = entry["samplingParams"];
+	if (sampling === void 0) return void 0;
+	if (!isPlainObject(sampling)) return void 0;
+	const defaults = {};
+	for (const [key, value] of Object.entries(sampling)) {
+		const field = SAMPLING_DEFAULTS[key];
+		if (field === void 0 || typeof value !== "number" || !Number.isFinite(value)) {
+			report(`sampling parameter "${key}" is not carried; only temperature, top_p, and top_k map onto a model's defaults`);
+			continue;
+		}
+		defaults[field] = value;
+	}
+	return Object.keys(defaults).length === 0 ? void 0 : defaults;
+}
+/**
+* One official chat entry as this adapter's model profile.
+* @param entry - official entry.
+* @param id - model id, from the entry or its catalog key.
+* @param interfaceType - protocol the converted route speaks.
+* @param report - diagnostic sink.
+* @returns the model profile the entry converts into.
+* @throws Error when the entry names no usable model id.
+*/
+function officialModel(entry, id, interfaceType, report) {
+	if (id.length === 0) throw new Error("an official chat entry names no model id");
+	const anthropic = interfaceType === "anthropic-messages";
+	const { effort, thinking } = officialThinking(entry, report);
+	const modalities = officialModalities(entry, report);
+	const defaults = anthropic ? void 0 : officialDefaults(entry, report);
+	if (anthropic && entry["samplingParams"] !== void 0) report("sampling parameters are not carried on anthropic-messages; that protocol ignores them");
+	const compat = entry["compat"];
+	let systemPromptUpdate;
+	let toolUpdate;
+	if (isPlainObject(compat)) for (const [flag, value] of Object.entries(compat)) {
+		const capability = COMPAT_CAPABILITIES[flag];
+		if (capability === void 0) {
+			if (value === false || value === void 0) continue;
+			report(`compat flag "${flag}" is not carried; declare the capability on the profile`);
+			continue;
+		}
+		if (value !== true) continue;
+		if (!anthropic) {
+			report(`compat flag "${flag}" is not carried; declare the capability on the profile`);
+			continue;
+		}
+		if (capability === "systemPromptUpdate") systemPromptUpdate = "in-history";
+		if (capability === "toolUpdate") toolUpdate = "addition-only";
+	}
+	const name = officialString(entry, "name");
+	const contextWindow = officialNumber(entry, "contextWindow");
+	const maxTokens = officialNumber(entry, "maxTokens");
+	const capabilities = {
+		...modalities.length === 0 ? {} : { modalities },
+		...effort.length === 0 ? {} : { effort },
+		...thinking.length === 0 ? {} : { thinking },
+		...systemPromptUpdate === void 0 ? {} : { systemPromptUpdate },
+		...toolUpdate === void 0 ? {} : { toolUpdate }
+	};
+	return {
+		id,
+		...name === void 0 ? {} : { name },
+		...contextWindow === void 0 ? {} : { contextWindow },
+		...maxTokens === void 0 ? {} : { maxTokens },
+		...Object.keys(capabilities).length === 0 ? {} : { capabilities },
+		...defaults === void 0 ? {} : { defaults }
+	};
+}
+/**
+* Convert one official provider file into this adapter's own profile facts.
+*
+* The conversion is total for the fields it understands and explicit about
+* the rest: it returns the profile plus one diagnostic line per official
+* field it could not carry, and it throws only when the file describes
+* something no single route can be — an unknown protocol, entries that
+* disagree about the protocol or the endpoint, or no chat model at all.
+*
+* @param source - parsed official file content, one provider's catalog.
+* @param route - route name the profile will serve under, for diagnostics.
+* @returns the converted profile facts and the conversion's diagnostics.
+* @throws Error when the file cannot become one route profile.
+*/
+function convertOfficialProvider(source, route) {
+	const prefix = `llm-service-lite: provider "${route}" catalog`;
+	if (!isPlainObject(source)) throw new Error(`${prefix} is not an object; an official provider file is one API-keyed map`);
+	const counted = /* @__PURE__ */ new Map();
+	const report = (message) => {
+		counted.set(message, (counted.get(message) ?? 0) + 1);
+	};
+	const models = [];
+	const apis = /* @__PURE__ */ new Set();
+	const baseURLs = /* @__PURE__ */ new Set();
+	let carriedHeaders;
+	let headersConflict = false;
+	for (const [api, group] of Object.entries(source)) {
+		if (!isPlainObject(group)) throw new Error(`${prefix} group "${api}" is not an object`);
+		for (const [key, raw] of Object.entries(group)) {
+			if (!isPlainObject(raw)) throw new Error(`${prefix} entry "${key}" is not an object`);
+			const entry = raw;
+			const type = officialString(entry, "type") ?? key.split(":", 1)[0];
+			if (type !== OFFICIAL_CHAT_TYPE) {
+				report(`entry "${key}" is a ${type} model, which this adapter does not serve`);
+				continue;
+			}
+			const officialApi = officialString(entry, "api") ?? api;
+			if (OFFICIAL_APIS[officialApi] === void 0) throw new Error(`${prefix} names api "${officialApi}", which this adapter does not serve; it serves ${Object.keys(OFFICIAL_APIS).join(", ")}`);
+			apis.add(officialApi);
+			const baseUrl = officialString(entry, "baseUrl");
+			if (baseUrl !== void 0) baseURLs.add(baseUrl);
+			const declaredHeaders = entry["headers"];
+			if (isPlainObject(declaredHeaders)) {
+				if (carriedHeaders === void 0) carriedHeaders = declaredHeaders;
+				else if (!deepEqualJson(declaredHeaders, carriedHeaders)) headersConflict = true;
+			}
+			for (const field of Object.keys(entry)) if (!KNOWN_ENTRY_FIELDS.has(field)) report(`field "${field}" is not carried`);
+			const id = officialString(entry, "id") ?? key.slice(key.indexOf(":") + 1);
+			models.push(officialModel(entry, id, OFFICIAL_APIS[officialApi], report));
+		}
+	}
+	if (apis.size > 1) throw new Error(`${prefix} mixes apis ${[...apis].sort().join(" and ")}; one route serves one protocol, so convert it into one profile per protocol`);
+	const [onlyApi] = [...apis];
+	if (onlyApi === void 0 || models.length === 0) throw new Error(`${prefix} carries no chat model this adapter serves`);
+	if (baseURLs.size > 1) throw new Error(`${prefix} names ${baseURLs.size} endpoints across its models; one route serves one baseURL`);
+	if (headersConflict) report("models declare different headers, which one route cannot carry");
+	return {
+		profile: {
+			interfaceType: OFFICIAL_APIS[onlyApi],
+			...baseURLs.size === 0 ? {} : { baseURL: [...baseURLs][0] },
+			...carriedHeaders === void 0 || headersConflict ? {} : { headers: carriedHeaders },
+			models
+		},
+		diagnostics: [...counted].map(([message, count]) => count === 1 ? `${prefix} ${message}` : `${prefix} ${message} (${count} models)`)
+	};
+}
+//#endregion
 //#region lib/types/profiles.js
 /**
 * Validation and resolution of configured provider profiles.
@@ -1337,13 +2222,21 @@ providers: z.dict(providerProfile).default({}).volatile() });
 const ENDPOINT_DEFAULTS = {
 	"openai-chat-completions": "https://api.openai.com/v1",
 	"anthropic-messages": "https://api.anthropic.com/v1",
-	"openai-responses": "https://api.openai.com/v1"
+	"openai-responses": "https://api.openai.com/v1",
+	"google-generative-ai": "https://generativelanguage.googleapis.com/v1beta"
 };
 /**
 * Request-body keys a profile may not set through `extraBody`. The adapter
 * owns each of them for a semantic reason — the conversation, the streaming
-* contract, the tool declarations, or the usage report — so a silent overwrite
-* would make a configured knob look applied while the adapter's value won.
+* contract, the tool declarations, the usage report, or the request mode the
+* library sets itself — so a configured knob would look applied while the
+* adapter's value won.
+*
+* The list mirrors the library's own protected set, wire spelling included:
+* `store`, `background`, `previous_response_id`, `reasoning` and `service_tier`
+* joined it when the library grew a background Responses lifecycle, and a
+* route that declared one through `extraBody` would otherwise be refused later
+* by the library's diagnostic, in its own vocabulary, instead of here.
 */
 const RESERVED_BODY_KEYS = [
 	"model",
@@ -1351,7 +2244,27 @@ const RESERVED_BODY_KEYS = [
 	"stream",
 	"stream_options",
 	"tools",
-	"system"
+	"system",
+	"input",
+	"contents",
+	"systemInstruction",
+	"reasoning",
+	"service_tier",
+	"background",
+	"background_options",
+	"previous_response_id",
+	"store"
+];
+/**
+* Keys no plain configuration object may carry: assigning one through a spread
+* or `Object.assign` merge would reach an object's prototype instead of a
+* field, so a profile that spells one in `extraBody` or `headers` is refused
+* before the library ever merges it.
+*/
+const PROTOTYPE_KEYS = [
+	"__proto__",
+	"constructor",
+	"prototype"
 ];
 /**
 * Materialize one declared visual-token accounting, refusing a declaration
@@ -1437,10 +2350,24 @@ function assertAddressable(provider, source) {
 	if (source.apiKeyEnv !== void 0 && source.apiKey !== void 0) throw new Error(`llm-service-lite: provider "${provider}" sets both apiKeyEnv and apiKey; name the credential once so the request cannot authenticate with an unintended one`);
 	assertRouteCapabilities(provider, source);
 	assertExtraBody(provider, source.extraBody);
-	for (const [name, value] of Object.entries(source.headers ?? {})) try {
-		new Headers([[name, value]]);
-	} catch (_invalidHeader) {
-		throw new Error(`llm-service-lite: provider "${provider}" header "${name}" is not valid for Fetch; use a valid HTTP field name and a single-line value representable as bytes`);
+	for (const [header, value] of Object.entries(source.headers ?? {})) {
+		if (PROTOTYPE_KEYS.includes(header.toLowerCase())) throw new Error(`llm-service-lite: provider "${provider}" header "${header}" is not a plain header name`);
+		try {
+			new Headers([[header, value]]);
+		} catch (_invalidHeader) {
+			throw new Error(`llm-service-lite: provider "${provider}" header "${header}" is not valid for Fetch; use a valid HTTP field name and a single-line value representable as bytes`);
+		}
+	}
+	// DSH-Android (patch 18): secret headers, the session header and the User-Agent token.
+	for (const [header, ref] of Object.entries(source.headerEnv ?? {})) {
+		if (PROTOTYPE_KEYS.includes(header.toLowerCase()) || !isHeaderName(header)) throw new Error(`llm-service-lite: provider "${provider}" headerEnv names "${header}", which is not a valid HTTP field name`);
+		if (typeof ref !== "string" || ref.length === 0) throw new Error(`llm-service-lite: provider "${provider}" headerEnv "${header}" names no credential`);
+	}
+	if (source.sessionHeader !== void 0 && !isHeaderName(source.sessionHeader)) throw new Error(`llm-service-lite: provider "${provider}" sessionHeader "${source.sessionHeader}" is not a valid HTTP field name`);
+	if (source.userAgent !== void 0) try {
+		new Headers([["user-agent", source.userAgent]]);
+	} catch (_invalidUserAgent) {
+		throw new Error(`llm-service-lite: provider "${provider}" userAgent is not a valid single-line header value`);
 	}
 	return source.interfaceType;
 }
@@ -1452,6 +2379,7 @@ function assertRouteCapabilities(provider, source) {
 /** Reject extra body fields that are not JSON, or that the adapter owns. */
 function assertExtraBody(provider, extraBody) {
 	for (const [key, value] of Object.entries(extraBody ?? {})) {
+		if (PROTOTYPE_KEYS.includes(key)) throw new Error(`llm-service-lite: provider "${provider}" extraBody field "${key}" is not a plain JSON field`);
 		if (RESERVED_BODY_KEYS.includes(key)) throw new Error(`llm-service-lite: provider "${provider}" extraBody sets reserved field "${key}"; the adapter owns ${RESERVED_BODY_KEYS.join(", ")}`);
 		if (!isJsonValue(value)) throw new Error(`llm-service-lite: provider "${provider}" extraBody field "${key}" is not a JSON value`);
 	}
@@ -1509,7 +2437,6 @@ function resolveModel(provider, model, interfaceType, fallbackContextWindow, fal
 	if (model.imagePixelBudget !== void 0 && !carriesImages) throw new Error(`llm-service-lite: provider "${provider}" model "${model.id}" sets imagePixelBudget without declaring image input`);
 	if (model.imageMaxBytes !== void 0 && !carriesImages) throw new Error(`llm-service-lite: provider "${provider}" model "${model.id}" sets imageMaxBytes without declaring image input`);
 	if (model.imageTokens !== void 0 && !carriesImages) throw new Error(`llm-service-lite: provider "${provider}" model "${model.id}" sets imageTokens without declaring image input`);
-	if (capabilities.imageOutput === true && interfaceType === "anthropic-messages") throw new Error(`llm-service-lite: provider "${provider}" model "${model.id}" declares image output on interfaceType "anthropic-messages"; that protocol has no assistant image part`);
 	if (capabilities.systemPromptUpdate !== void 0 || capabilities.toolUpdate !== void 0) {
 		const declared = capabilities.systemPromptUpdate !== void 0 ? "systemPromptUpdate" : "toolUpdate";
 		if (interfaceType !== "anthropic-messages") throw new Error(`llm-service-lite: provider "${provider}" model "${model.id}" declares ${declared} on interfaceType "${interfaceType}"; only anthropic-messages carries a mid-history system message`);
@@ -1519,8 +2446,24 @@ function resolveModel(provider, model, interfaceType, fallbackContextWindow, fal
 	const family = familyFactsOf(model.id);
 	if (family.replayRequired && capabilities.replayReasoning === false) throw new Error(`llm-service-lite: provider "${provider}" model "${model.id}" turns off reasoning replay, but family "${family.family}" requires it on every follow-up turn`);
 	const replayReasoning = family.replayRequired ? true : capabilities.replayReasoning ?? capabilities.reasoningContent ?? family.replayReasoning;
-	const effort = capabilities.effort === void 0 || capabilities.effort.length === 0 ? [...family.effort] : [...capabilities.effort];
-	const thinking = capabilities.thinking === void 0 || capabilities.thinking.length === 0 ? [...family.thinking] : [...capabilities.thinking];
+	// DSH-Android (patch 22): a profile that declares effort levels, thinking modes or a thinking style
+	// states the model's whole reasoning control, so an id the family table misreads or does not know
+	// can be given its real levels, a thinking switch, or none (a style with no levels); the family's
+	// levels and default level apply only when it declares none of the three. Upstream each list fell
+	// back to the family's on its own (the schema materializes an absent list as []), and the family's
+	// effort levels win over declared modes, so neither a switch nor "no control" could be declared.
+	const declaresReasoning = (capabilities.effort?.length ?? 0) > 0 || (capabilities.thinking?.length ?? 0) > 0 || capabilities.thinkingStyle !== void 0;
+	const effort = declaresReasoning ? [...capabilities.effort ?? []] : [...family.effort];
+	const thinking = declaresReasoning ? [...capabilities.thinking ?? []] : [...family.thinking];
+	// DSH-Android (patch 22/23): @snnh/llm-api refuses any effort on a model without a thinkingStyle,
+	// and upstream's openai-reasoning* families declare effort but no style. An effort-only chat route
+	// (what the old wire sent: `reasoning_effort`, no switch) and a Responses route (effort only) each
+	// get the style that spells just that.
+	let thinkingStyle = capabilities.thinkingStyle ?? family.thinkingStyle;
+	if (thinkingStyle === void 0 && effort.length > 0) {
+		if (interfaceType === "openai-responses") thinkingStyle = "extended";
+		else if (interfaceType === "openai-chat-completions") thinkingStyle = "effort_only";
+	}
 	return {
 		id: model.id,
 		name: model.name ?? model.id,
@@ -1530,20 +2473,24 @@ function resolveModel(provider, model, interfaceType, fallbackContextWindow, fal
 		family: family.family,
 		modalities: modalities.length === 0 ? [...family.modalities] : [...modalities],
 		effort,
-		effortDefault: capabilities.effort === void 0 || capabilities.effort.length === 0 ? family.effortDefault : void 0,
+		effortDefault: declaresReasoning ? void 0 : family.effortDefault,
 		thinking,
-		thinkingStyle: capabilities.thinkingStyle ?? family.thinkingStyle,
+		thinkingStyle,
 		reasoningContent: capabilities.reasoningContent ?? family.reasoningContent,
 		replayReasoning,
+		// DSH-Android (patch 17): distinguish an explicit replayReasoning:false (no echo, even on tool turns)
+		// from a family that simply does not declare replay (tool-call turns still echo the field received).
+		replayExplicitOff: capabilities.replayReasoning === false,
 		replayRequired: family.replayRequired,
-		encryptedReplay: capabilities.responsesEncryptedReplay ?? false,
+		// DSH-Android (patch 23): OpenAI reasoning models on the Responses wire replay their reasoning
+		// encrypted by default (#84): the API refuses a follow-up whose `fc_` item lost its `rs_` item.
+		encryptedReplay: capabilities.responsesEncryptedReplay ?? (interfaceType === "openai-responses" && family.family?.startsWith("openai-reasoning") === true),
 		systemPromptUpdate: capabilities.systemPromptUpdate,
 		toolUpdate: capabilities.toolUpdate,
 		tools: capabilities.tools ?? true,
 		imagePixelBudget: model.imagePixelBudget === "low" ? LOW_DETAIL_IMAGE_PIXEL_BUDGET : model.imagePixelBudget,
 		imageMaxBytes: model.imageMaxBytes,
-		imageTokens: model.imageTokens === void 0 ? void 0 : resolveImageTokens(provider, model.id, model.imageTokens),
-		imageOutput: capabilities.imageOutput ?? false
+		imageTokens: model.imageTokens === void 0 ? void 0 : resolveImageTokens(provider, model.id, model.imageTokens)
 	};
 }
 /**
@@ -1564,7 +2511,6 @@ function resolveProfiles(providers, validation = "strict") {
 	const resolved = /* @__PURE__ */ new Map();
 	for (const [provider, rawSource] of Object.entries(providers ?? {})) {
 		if (provider.length === 0) throw new Error("llm-service-lite: provider route names must be non-empty");
-		if (resolved.has(provider)) throw new Error(`llm-service-lite: duplicate provider route "${provider}"`);
 		let source;
 		let catalogDiagnostics;
 		try {
@@ -1583,7 +2529,7 @@ function resolveProfiles(providers, validation = "strict") {
 			continue;
 		}
 		const defaultContextWindow = source.defaultContextWindow ?? 256e3;
-		const defaultMaxTokens = source.defaultMaxTokens ?? 65536;
+		const defaultMaxTokens = source.defaultMaxTokens ?? DEFAULT_MAX_TOKENS;
 		let models;
 		try {
 			models = (source.models ?? []).map((model) => resolveModel(provider, model, interfaceType, defaultContextWindow, defaultMaxTokens));
@@ -1606,6 +2552,10 @@ function resolveProfiles(providers, validation = "strict") {
 			apiKeyEnv: source.apiKeyEnv === void 0 ? void 0 : credentialRef(source.apiKeyEnv),
 			apiKey: source.apiKey,
 			headers: { ...source.headers },
+			// DSH-Android (patch 18): secret headers resolved per request, session header, User-Agent token.
+			headerEnv: Object.fromEntries(Object.entries(source.headerEnv ?? {}).map(([header, ref]) => [header, credentialRef(ref)])),
+			...source.sessionHeader === void 0 || source.sessionHeader === "" ? {} : { sessionHeader: source.sessionHeader },
+			...source.userAgent === void 0 || source.userAgent === "" ? {} : { userAgent: source.userAgent },
 			promptCaching: source.promptCaching ?? false,
 			includeUsage: source.includeUsage ?? false,
 			extraBody: { ...source.extraBody },
@@ -1725,6 +2675,8 @@ function validateConvertedCatalog(provider, profile, interfaceType) {
 		diagnostics
 	};
 }
+/** Largest catalog file the resolver will read: an operator file, not an unbounded stream. */
+const MAX_CATALOG_BYTES = 16777216;
 /**
 * Materialize one profile's official-format catalog, when it names one.
 *
@@ -1747,9 +2699,12 @@ function materializeCatalog(provider, source) {
 	};
 	let content;
 	if (typeof catalog === "string") try {
+		const info = statSync(catalog);
+		if (!info.isFile()) throw new Error("the path is not a regular file");
+		if (info.size > MAX_CATALOG_BYTES) throw new Error(`the file is larger than ${String(MAX_CATALOG_BYTES / 1048576)} MiB`);
 		content = JSON.parse(readFileSync(catalog, "utf8"));
 	} catch (error) {
-		const detail = error instanceof Error ? error.message : String(error);
+		const detail = error instanceof SyntaxError ? "the file is not valid JSON" : error instanceof Error ? error.message : String(error);
 		throw new Error(`llm-service-lite: provider "${provider}" catalog "${catalog}" cannot be read: ${detail}`);
 	}
 	else content = catalog;
@@ -1861,7 +2816,6 @@ function modelOf(profile, model) {
 		imagePixelBudget: void 0,
 		imageMaxBytes: void 0,
 		imageTokens: void 0,
-		imageOutput: false,
 		encryptedReplay: false,
 		systemPromptUpdate: void 0,
 		toolUpdate: void 0,
@@ -1975,14 +2929,6 @@ function reasoningLevelOf(model, level) {
 	return {};
 }
 /**
-* Whether a model's route can replay prior reasoning for the next request.
-* @param model - resolved route.
-* @returns true when the route carries reasoning content and sends it back.
-*/
-function replaysReasoning(model) {
-	return model.replayReasoning && model.reasoningContent;
-}
-/**
 * The reasoning level one request should act on: the caller's own when it
 * named one, else the level the model's family applies by default.
 * @param model - resolved route.
@@ -1993,13 +2939,19 @@ function reasoningLevelFor(model, requested) {
 	return requested ?? model.effortDefault;
 }
 /**
-* The advisory catalog entry for one model.
-* @param profile - resolved route.
-* @param model - resolved model facts.
-* @returns the seam's model info.
+* The modalities one model's answers may carry.
+*
+* Every route this plugin serves answers in text: the wires are carried by
+* `@snnh/llm-api`, whose unified event stream models text, thinking, and tool
+* calls, and a provider that also returns pictures reaches the session through
+* the harness's own image-capable adapter rather than through a claim this
+* plugin cannot keep. Declaring it explicitly (rather than leaving it unknown)
+* is what makes an image block from one of these routes a failure a caller can
+* see.
+* @returns the one output modality every route here declares.
 */
-function outputModalitiesOf(model) {
-	return model.imageOutput ? ["text", "image"] : ["text"];
+function outputModalitiesOf() {
+	return ["text"];
 }
 /**
 * The modalities one model's answers may carry. A model that declared image
@@ -2016,7 +2968,7 @@ function catalogInfo(profile, model) {
 		id: model.id,
 		name: model.name,
 		inputModalities: [...model.modalities],
-		outputModalities: [...outputModalitiesOf(model)]
+		outputModalities: [...outputModalitiesOf()]
 	};
 }
 /**
@@ -2042,7 +2994,7 @@ function resolvedModelInfo(profile, model) {
 		id: facts.id,
 		name: facts.name,
 		inputModalities: [...facts.modalities],
-		outputModalities: [...outputModalitiesOf(facts)],
+		outputModalities: [...outputModalitiesOf()],
 		context: { contextWindow: facts.contextWindow },
 		...facts.defaults.maxTokens === void 0 ? {} : { defaultMaxTokens: facts.defaults.maxTokens },
 		...facts.systemPromptUpdate === void 0 ? {} : { systemPromptUpdate: facts.systemPromptUpdate },
@@ -2057,2550 +3009,1199 @@ function resolvedModelInfo(profile, model) {
 	};
 }
 //#endregion
-//#region lib/types/anthropic-messages.js
+//#region lib/types/replay.js
 /**
-* The `anthropic-messages` wire: request assembly and the pairing repair every
-* durable history needs before it crosses this protocol.
+* Adapter-private replay metadata.
 *
-* Two rules of the Messages API are not properties of the conversation but of
-* the request, and a durable session can violate both: every `tool_use` block
-* must be answered by exactly one `tool_result`, and that result must arrive in
-* the user turn that immediately follows its call. A history written across an
-* interrupted turn, a crash, or a compaction boundary can carry a result whose
-* call is gone, two results for one call, or a call nothing ever answered —
-* and the endpoint answers any of them with a 400 rather than a completion.
-* The translation therefore repairs the pairing on the way out: orphan results
-* are dropped, a repeated call id or result id collapses to its first
-* occurrence, an unanswered call is answered with a placeholder, and the
-* results of one parallel batch merge into the single user turn the protocol
-* requires. The endpoint then reads a request it would have accepted from a
-* well-formed conversation, without the durable log being rewritten.
+* A durable assistant message stores text and reasoning as plain text, but a
+* provider can require more than text to continue a turn: Anthropic refuses a
+* thinking block whose signature is gone, the Responses protocol replays its
+* own reasoning item, and Gemini binds a *thought signature* to an answer or a
+* tool call that must come back verbatim on the next request. The harness
+* reserves exactly one place for that — the `replayState` an adapter attaches to
+* its terminal `finish` chunk, which comes back on the assistant message's
+* source — so this module defines what this adapter puts there.
 *
-* The other half of the port is replay fidelity: this protocol returns signed
-* thinking blocks, and returning a turn without its signature is itself a 400.
-* A signature is kept as adapter-private replay metadata on the assistant
-* message — the one place the harness reserves for exactly this — and is read
-* back only for the provider and model that produced it.
+* The envelope holds one entry per emitted block, in first-seen stream order,
+* which is the same order the harness assembler gives the assembled blocks. An
+* entry is `null` when the block has nothing to replay, and otherwise states
+* what its block type can carry:
 *
-* @module dsh-llm-service-lite/anthropic-messages
+* - `reasoning` holds the library's thinking value verbatim, so a replay is
+*   byte-identical to what the endpoint issued;
+* - `text` holds a Gemini thought signature for one answer; and
+* - `tool-call` holds the signature and provider-issued call id Gemini reuses
+*   on the response that pairs with the call.
+*
+* Version 1 wrote bare `{ thinking }` entries; a stored turn from that version
+* still replays, because a reader that finds no `kind` reads the entry the only
+* way v1 could have meant it.
+*
+* @module dsh-llm-service-lite/replay
 */
-/** `anthropic-version` this transport speaks; the API requires the header. */
-const ANTHROPIC_VERSION$1 = "2023-06-01";
-/** What one unanswered call is answered with, so the protocol's pairing holds. */
-const MISSING_RESULT_TEXT = "Tool result missing: this call did not complete.";
 /**
-* What one assistant turn contributes when nothing else survives translation —
-* a turn whose reasoning had no usable signature and whose calls were already
-* declared earlier. The protocol refuses an empty content array, and this
-* states the omission to the model instead of inventing a sentence for it.
+* Discriminator of this adapter's replay metadata.
+*
+* The name is historical: it was written when the envelope carried reasoning
+* alone, and it is the one field every stored turn already holds, so it stays
+* even though version 2 also carries answer and tool-call signatures.
 */
-const TRIMMED_TURN_TEXT = "[context trimmed]";
-/** Replay-metadata kinds this transport writes and reads. */
-const REPLAY_KIND = "llm-service-lite-anthropic";
-/** Joined text of the blocks a message contributes as text. */
-function textOf$2(message) {
-	return message.content.flatMap((block) => block.type === "text" ? [block.text ?? ""] : []).join("");
+const REPLAY_KIND = "llm-service-lite-reasoning";
+/** Schema version of this adapter's replay metadata. */
+const REPLAY_VERSION = 2;
+/**
+* Build the terminal chunk's replay metadata.
+* @param entries - one entry per emitted block, in block order.
+* @returns the envelope to attach to the `finish` chunk.
+*/
+function replayEnvelope(entries, baseURL) {
+	return {
+		response: {
+			kind: REPLAY_KIND,
+			version: 2,
+			// DSH-Android (patch 17): bind replayed thinking to the endpoint that issued it. The
+			// provider name alone is not enough: a moved route keeps its name but changes baseURL.
+			...baseURL === void 0 ? {} : { baseURL }
+		},
+		blocks: entries
+	};
+}
+/** Whether one unknown value is this adapter's response half, of either schema. */
+function isReplayResponse(value) {
+	if (value === null || typeof value !== "object") return false;
+	const candidate = value;
+	return candidate.kind === "llm-service-lite-reasoning" && (candidate.version === 2 || candidate.version === 1);
 }
 /**
-* The replay metadata of one assistant message, when this route may use it.
+* Read one stored entry under the schema its envelope was written with.
 *
-* Every mismatch degrades the message to provider-neutral history instead of
-* failing the request: a signature is bound to both the provider and the model
-* that issued it, another adapter's metadata means nothing here, and a
-* truncated envelope cannot be aligned with the content it decorated. The
-* degradation costs the thinking text of that one turn — an unsigned thinking
-* block is rejected outright — while the text and the calls survive.
+* A version-1 entry is a bare `{ thinking }`, which is the only shape that
+* version wrote; a version-2 entry states its own kind, and an entry whose kind
+* this version does not know reads as nothing to replay rather than as an
+* error — a newer adapter may have written it.
 *
-* @param message - durable assistant message with optional adapter-private replay metadata.
-* @param provider - route this request is addressed to.
-* @param model - exact model this request is addressed to.
-* @returns one entry per durable content block, or undefined when none applies.
+* @param entry - one block's stored metadata.
+* @param version - schema version of the envelope it came from.
+* @returns the entry, or null when there is nothing to replay.
 */
-function replayBlocksOf$1(message, provider, model) {
-	const source = message.source;
-	if (source.provider !== provider || source.model !== model) return void 0;
-	const envelope = source.replayState;
-	if (typeof envelope !== "object" || envelope === null || Array.isArray(envelope)) return void 0;
-	const record = envelope;
-	const response = record["response"];
-	if (typeof response !== "object" || response === null || Array.isArray(response)) return void 0;
-	const facts = response;
-	if (facts["kind"] !== "llm-service-lite-anthropic" || facts["version"] !== 1) return void 0;
-	const blocks = record["blocks"];
-	if (!Array.isArray(blocks) || blocks.length !== message.content.length) return void 0;
-	const entries = blocks;
-	for (const [position, block] of message.content.entries()) {
-		const entry = entries[position];
-		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return void 0;
-		const replay = entry;
-		if (replay["type"] !== block.type) return void 0;
-		if (block.type !== "reasoning") continue;
-		for (const signature of ["signature", "redacted"]) {
-			const value = replay[signature];
-			if (value !== void 0 && typeof value !== "string") return void 0;
-		}
+function entryOf(entry, version) {
+	if (entry === null || typeof entry !== "object") return null;
+	const stored = entry;
+	if (version === 1) {
+		const thinking = stored.thinking;
+		if (thinking === null || typeof thinking !== "object") return null;
+		return {
+			kind: "reasoning",
+			thinking
+		};
 	}
-	return entries;
+	switch (stored.kind) {
+		case "reasoning":
+			if (stored.thinking === null || typeof stored.thinking !== "object") return null;
+			return {
+				kind: "reasoning",
+				thinking: stored.thinking
+			};
+		case "text": return typeof stored.signature === "string" && stored.signature.length > 0 ? {
+			kind: "text",
+			signature: stored.signature
+		} : null;
+		case "tool-call": {
+			const signature = typeof stored.signature === "string" && stored.signature.length > 0 ? stored.signature : void 0;
+			const providerId = typeof stored.providerId === "string" && stored.providerId.length > 0 ? stored.providerId : void 0;
+			// DSH-Android (patch 17): Gemini-compatible gateways attach extra_content (thought signature) per call.
+			const extraContent = stored.extraContent !== null && typeof stored.extraContent === "object" ? stored.extraContent : void 0;
+			if (signature === void 0 && providerId === void 0 && extraContent === void 0) return null;
+			return {
+				kind: "tool-call",
+				...signature === void 0 ? {} : { signature },
+				...providerId === void 0 ? {} : { providerId },
+				...extraContent === void 0 ? {} : { extraContent }
+			};
+		}
+		default: return null;
+	}
 }
 /**
-* Read the calls and the results of one history.
-* @param messages - complete request inputs.
-* @returns the first result per call id, and every declared call id.
+* Read the per-block replay entries of one assistant message.
+*
+* Anything this adapter did not write — another adapter's envelope, an older
+* schema, a value that is not an envelope at all — reads as "nothing to
+* replay", which degrades to the text-only behaviour instead of failing a turn
+* whose history predates this version.
+*
+* @param state - the assistant message source's `replayState`.
+* @returns entries by assembled block position, or undefined when unusable.
 */
-function scanPairings$1(messages) {
-	const outputs = /* @__PURE__ */ new Map();
-	const calls = /* @__PURE__ */ new Set();
-	for (const message of messages) {
-		if (message.role === "tool") {
-			const id = String(message.toolCallId);
-			if (outputs.has(id)) continue;
-			outputs.set(id, {
-				text: textOf$2(message),
-				isError: message.isError === true,
-				media: message.content.flatMap((block) => block.type === "image" ? [block] : [])
+function replayEntriesOf(state) {
+	if (state === null || typeof state !== "object") return void 0;
+	const envelope = state;
+	if (!isReplayResponse(envelope.response)) return void 0;
+	if (!Array.isArray(envelope.blocks)) return void 0;
+	const version = envelope.response.version;
+	return envelope.blocks.map((entry) => entryOf(entry, version));
+}
+/**
+* Combine the replayed reasoning of several blocks into the single value the
+* library's assistant message carries.
+*
+* The durable text always wins over the replayed text: the assembled content is
+* what the session shows and what compaction rewrites, while the replay half
+* contributes only what text cannot carry — signatures, redacted blocks, and
+* the provider's own reasoning item.
+*
+* @param texts - reasoning text of the message's reasoning blocks, in order.
+* @param entries - the replay facts of those same blocks, in order.
+* @returns the library's thinking value, or undefined when nothing may be replayed.
+*/
+function combineReasoning(texts, entries) {
+	if (entries.length === 0) return void 0;
+	const blocks = [];
+	for (const [index, entry] of entries.entries()) {
+		const text = texts[index] ?? entry.text;
+		if (entry.blocks !== void 0 && entry.blocks.length > 0) {
+			blocks.push(...entry.blocks);
+			continue;
+		}
+		if (entry.redacted !== void 0) {
+			blocks.push({
+				type: "redacted_thinking",
+				data: entry.redacted
 			});
 			continue;
 		}
-		if (message.role !== "assistant") continue;
-		for (const block of message.content) if (block.type === "tool-call") calls.add(String(block.id));
+		blocks.push({
+			type: "thinking",
+			text,
+			...entry.signature === void 0 ? {} : { signature: entry.signature }
+		});
 	}
+	const last = entries[entries.length - 1];
 	return {
-		outputs,
-		calls
+		text: texts.join("\n"),
+		...limitBlocks(blocks) ? { blocks } : {},
+		...last.signature === void 0 ? {} : { signature: last.signature },
+		...last.redacted === void 0 ? {} : { redacted: last.redacted },
+		...last.encrypted === void 0 ? {} : { encrypted: last.encrypted },
+		...last.item === void 0 ? {} : { item: last.item }
 	};
 }
 /**
-* The `source` one retained image travels as: base64 inline, because a
-* gateway-reachable URL is not something this adapter can assume.
-* @param version - request bytes read from the attachment provider.
-* @returns the protocol's base64 source object.
+* Whether a replayed block list is worth carrying beside the plain text.
+* A single unsigned thinking block restates the text and nothing more.
+* @param blocks - the blocks assembled from replay entries.
+* @returns true when at least one block carries more than its text.
 */
-function imageSource(version) {
-	return {
-		type: "base64",
-		media_type: version.mediaType,
-		data: Buffer.from(version.data).toString("base64")
-	};
+function limitBlocks(blocks) {
+	return blocks.some((block) => block.type === "redacted_thinking" || block.signature !== void 0 && block.signature.length > 0);
+}
+//#endregion
+//#region lib/types/request.js
+/**
+* Durable history to `@snnh/llm-api` request vocabulary.
+*
+* The library speaks one unified message model for every wire, so this module
+* carries the harness's durable blocks into it and nothing else: no provider
+* spelling, no request body, no field the endpoint owns. What it does own is
+* the repair a durable log needs before any provider reads it —
+*
+* - a call whose result never landed is answered with the placeholder the
+*   endpoint requires, and a result whose call is gone is dropped;
+* - a call id repeated inside one turn collapses to its first occurrence, and
+*   an id a later turn reuses gets a distinct outgoing id so every wire keeps
+*   both calls; and
+* - reasoning is replayed only for the provider that produced it, with the
+*   signature that provider issued.
+*
+* Three further projections are the harness's own: a leading `system` message
+* becomes the request's system prompt (the slot every wire hoists it into), a
+* mid-history `system` or `developer` message keeps its position as a system
+* turn so a changed instruction follows the cached prefix, and tool changes
+* travel as the library's `toolChanges` reference list.
+*
+* @module dsh-llm-service-lite/request
+*/
+/**
+* What one unanswered call is answered with, so a history cut off by an
+* interrupted turn still pairs every call with a result.
+*/
+const MISSING_RESULT_TEXT = "Tool result missing: this call did not complete.";
+/**
+* What one assistant turn states when nothing else survives translation — a
+* turn whose reasoning lost its signature and whose calls were all declared by
+* an earlier turn.
+*
+* The Messages protocol refuses an empty turn and reads the history as
+* alternating roles, so such a turn has to be said to exist; the marker states
+* the omission rather than inventing a sentence for the model. The two
+* OpenAI wires take an empty turn, so they drop it instead.
+*/
+const TRIMMED_TURN_TEXT = "[context trimmed]";
+/** The text one message contributes, in block order. */
+function textOf(message) {
+	return message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("");
+}
+/** The reasoning text one message contributes, in block order. */
+function reasoningTextOf(message) {
+	return message.content.flatMap((block) => block.type === "reasoning" ? [block.text] : []).join("\n");
 }
 /**
-* One image occurrence as a part: its bytes, or the placeholder text an
-* offloaded occurrence left in its place.
-* @param block - durable image occurrence.
-* @param versions - prepared request versions, keyed by durable attachment id.
-* @returns the protocol part.
+* The content of one request turn: a plain string when it carries text only,
+* because a parts array of one text part buys nothing and some gateways reject
+* the array outright.
+*
+* @param blocks - the turn's blocks.
+* @param versions - prepared request images, keyed by durable attachment id.
+* @param encoded - base64 payloads already encoded in this request, by attachment id.
+* @returns the library's content value, or undefined when nothing survives.
 * @throws LlmError `INVALID_CONFIG` when a retained occurrence has no prepared version.
 */
-function imagePart$1(block, versions) {
+function contentOf(blocks, versions, encoded) {
+	const parts = [];
+	for (const block of blocks) {
+		if (block.type === "text") {
+			if (block.text.length > 0) parts.push({
+				type: "text",
+				text: block.text
+			});
+			continue;
+		}
+		if (block.type !== "image") continue;
+		parts.push(imagePartOf(block, versions, encoded));
+	}
+	if (parts.length === 0) return void 0;
+	return parts.every((part) => part.type === "text") ? parts.map((part) => part.type === "text" ? part.text : "").join("") : parts;
+}
+/**
+* One image occurrence as the library carries it: bytes and their media type,
+* or the placeholder an offloaded occurrence states instead.
+*
+* The base64 payload is encoded once per attachment per request and reused by
+* every later occurrence of the same image.
+*
+* @param block - the occurrence.
+* @param versions - prepared request images, keyed by durable attachment id.
+* @param encoded - base64 payloads already encoded in this request, by attachment id.
+* @returns the content part.
+* @throws LlmError `INVALID_CONFIG` when a retained occurrence has no prepared version.
+*/
+function imagePartOf(block, versions, encoded) {
 	if (block.offloaded === true) return {
 		type: "text",
 		text: offloadedImageText$1(block)
 	};
-	const version = versions.get(block.attachment.attachmentId);
-	if (version === void 0) throw new LlmError("llm-service-lite: a retained image occurrence reached the wire without a prepared request version", "INVALID_CONFIG");
+	const id = block.attachment.attachmentId;
+	const version = versions.get(id);
+	if (version === void 0) throw new LlmError("llm-service-lite: a retained image occurrence reached the request without a prepared version", "INVALID_CONFIG");
+	let data = encoded.get(id);
+	if (data === void 0) {
+		data = Buffer.from(version.data).toString("base64");
+		encoded.set(id, data);
+	}
 	return {
 		type: "image",
-		source: imageSource(version)
-	};
-}
-/** One user turn's parts, with every image resolved and unknown blocks skipped. */
-function userParts$1(content, versions) {
-	const parts = [];
-	for (const block of content) {
-		if (block.type === "text") {
-			if (block.text.length > 0) parts.push({
-				type: "text",
-				text: block.text
-			});
-			continue;
-		}
-		if (block.type === "image") parts.push(imagePart$1(block, versions));
-	}
-	return parts;
-}
-/** Tool arguments as the protocol's `input` object; a malformed payload sends `{}` rather than an invalid request. */
-function toolInput(argumentsText) {
-	try {
-		const parsed = JSON.parse(argumentsText);
-		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) return parsed;
-	} catch (_malformedArguments) {}
-	return {};
-}
-/**
-* One tool result, with the media the result carried inlined beside its text.
-* @param id - call id this result answers.
-* @param output - the result as the durable log holds it, when it holds one.
-* @param versions - prepared request versions, keyed by durable attachment id.
-* @returns the protocol part.
-*/
-function toolResultPart(id, output, versions) {
-	if (output === void 0) return {
-		type: "tool_result",
-		tool_use_id: id,
-		content: MISSING_RESULT_TEXT
-	};
-	return {
-		type: "tool_result",
-		tool_use_id: id,
-		content: output.media.length === 0 ? output.text : [{
-			type: "text",
-			text: output.text
-		}, ...output.media.map((block) => imagePart$1(block, versions))],
-		...output.isError ? { is_error: true } : {}
-	};
-}
-/** One reasoning block as it goes back on the wire, or nothing when it cannot be signed. */
-function reasoningPart(text, replay) {
-	if (replay === void 0 || replay.type !== "reasoning") return void 0;
-	if (replay.redacted !== void 0) return {
-		type: "redacted_thinking",
-		data: replay.redacted
-	};
-	if (replay.signature === void 0 || replay.signature.length === 0) return void 0;
-	return {
-		type: "thinking",
-		thinking: text,
-		signature: replay.signature
+		data,
+		mediaType: version.mediaType
 	};
 }
 /**
-* Translate the durable history into Messages wire messages.
+* Pair every tool result with the turn whose call it answers.
 *
-* A route that declared `systemPromptUpdate` or `toolUpdate` gets those
-* changes on the wire this protocol spells them: a `system`-role message at
-* the position the change belongs to, carrying the prompt snapshot and the
-* tool references that activate or deactivate a declared tool. The message is
-* held back until the turn it follows is a user turn, because this protocol
-* reads a system message as an instruction between turns rather than as a
-* sibling of one. Every other route keeps the folding rule below.
+* A result belongs to the nearest preceding turn that asked for its call id
+* and has no result for it yet — the turn the durable log places it after. A
+* result with no such turn is an orphan and dropped, and a second result for a
+* call already answered is ignored. Call ids are collected per turn: a
+* repeated id inside one turn collapses to its first occurrence, while the
+* same id on a later turn is that turn's own call, because a provider that
+* numbers calls per response (Gemini's fallback ids) reuses `call_1` on every
+* turn.
 *
-* @param options - the assembled request.
-* @param provider - route this request is addressed to, for replay matching.
-* @param model - the route's declared facts for this model, including replay identity and the two mid-history capabilities.
+* @param messages - complete request inputs.
 * @param versions - prepared request images, keyed by durable attachment id.
-* @returns protocol messages in conversation order, always ending on a user turn
-*   once a call has been made in them.
+* @param encoded - base64 payloads already encoded in this request, by attachment id.
+* @returns the results each assistant turn is answered with, by message index.
 */
-function toAnthropicMessages(options, provider, model, versions) {
-	const messages = options.messages;
-	const { outputs, calls } = scanPairings$1(messages);
-	const declared = /* @__PURE__ */ new Set();
-	const answered = /* @__PURE__ */ new Set();
-	let pending = [];
-	let batch = [];
-	const out = [];
-	/** Whether a mid-history change travels as the `system` message this protocol reserves for it. */
-	const inHistory = model.systemPromptUpdate === "in-history" || model.toolUpdate !== void 0;
-	let updates = [];
-	/**
-	* Place the queued mid-history changes. They belong between the user turn
-	* they instruct and the assistant turn that answers it, which is also the
-	* only position this protocol accepts them in — a change that would land
-	* before any turn is a request the endpoint rejects, so it is refused here
-	* with the reason instead.
-	*/
-	const flushUpdates = () => {
-		if (updates.length === 0) return;
-		if (out.at(-1)?.role !== "user") throw new LlmError("llm-service-lite: a mid-history system update has no preceding user turn to follow; this route declared systemPromptUpdate or toolUpdate, which needs one", "UNSUPPORTED_CONTENT");
-		out.push({
-			role: "system",
-			content: updates
-		});
-		updates = [];
-	};
-	/**
-	* The one exit for a call the durable log never answered: it is answered with
-	* what it did produce, or with a placeholder. Registering the id here is what
-	* makes a later real result a duplicate the repair drops rather than a second
-	* result for one call.
-	*/
-	const answers = (ids) => {
-		const parts = [];
-		for (const id of ids) {
-			if (answered.has(id)) continue;
-			answered.add(id);
-			parts.push(toolResultPart(id, outputs.get(id), versions));
-		}
-		return parts;
-	};
-	const flushBatch = () => {
-		if (batch.length === 0) return;
-		const content = [...batch, ...answers(pending)];
-		batch = [];
-		pending = [];
-		out.push({
-			role: "user",
-			content
-		});
-	};
-	const flushPending = () => {
-		if (pending.length === 0) return;
-		const content = answers(pending);
-		pending = [];
-		out.push({
-			role: "user",
-			content
-		});
-	};
-	const leading = usesLeadingSystem$1(options);
+function turnsOf(messages, versions, encoded) {
+	const turns = /* @__PURE__ */ new Map();
+	const askedBy = /* @__PURE__ */ new Map();
 	for (const [index, message] of messages.entries()) {
-		if (leading && index === 0) continue;
-		if (message.role === "tool") {
-			const id = String(message.toolCallId);
-			if (calls.has(id) && declared.has(id) && !answered.has(id)) {
-				answered.add(id);
-				batch.push(toolResultPart(id, outputs.get(id), versions));
+		if (message.role === "assistant") {
+			const ids = /* @__PURE__ */ new Set();
+			for (const block of message.content) if (block.type === "tool-call") ids.add(String(block.id));
+			if (ids.size === 0) continue;
+			const turn = { results: /* @__PURE__ */ new Map() };
+			turns.set(index, turn.results);
+			for (const id of ids) {
+				const asked = askedBy.get(id);
+				if (asked === void 0) askedBy.set(id, [turn]);
+				else asked.push(turn);
 			}
-			if (messages[index + 1]?.role !== "tool") flushBatch();
 			continue;
 		}
-		flushBatch();
-		flushPending();
-		if (inHistory && message.role !== "system" && message.role !== "developer" && message.content.some((block) => block.type === "tool-addition" || block.type === "tool-removal")) throw new LlmError(`llm-service-lite: a ${message.role} message carries a tool-addition or tool-removal block; both belong to developer messages, and this protocol has no part for them on another role`, "UNSUPPORTED_CONTENT");
-		if (message.role === "user") {
-			const content = userParts$1(message.content, versions);
-			if (content.length > 0) out.push({
-				role: "user",
-				content
+		if (message.role !== "tool") continue;
+		const id = String(message.toolCallId);
+		const asked = askedBy.get(id);
+		if (asked === void 0) continue;
+		for (let position = asked.length - 1; position >= 0; position -= 1) {
+			const turn = asked[position];
+			if (turn.results.has(id)) continue;
+			const content = contentOf(message.content, versions, encoded);
+			turn.results.set(id, {
+				content: content ?? "",
+				isError: message.isError === true
 			});
-			continue;
+			break;
 		}
-		if (message.role === "system" || message.role === "developer") {
-			if (inHistory && (message.role === "developer" || model.systemPromptUpdate === "in-history")) {
-				updates.push(...systemParts(message));
-				continue;
-			}
-			const text = textOf$2(message);
-			if (text.length > 0) out.push({
-				role: "user",
-				content: [{
-					type: "text",
-					text
-				}]
-			});
-			continue;
-		}
-		flushUpdates();
-		const replayed = replayBlocksOf$1(message, provider, model.id);
-		const content = [];
-		for (const [position, block] of message.content.entries()) {
-			if (block.type === "text") {
-				if (block.text.length > 0) content.push({
-					type: "text",
-					text: block.text
-				});
-				continue;
-			}
-			if (block.type === "tool-call") {
-				const id = String(block.id);
-				if (declared.has(id)) continue;
-				declared.add(id);
-				pending.push(id);
-				content.push({
-					type: "tool_use",
-					id,
-					name: block.name,
-					input: toolInput(block.arguments)
-				});
-				continue;
-			}
-			if (block.type === "reasoning") {
-				const part = reasoningPart(block.text, replayed?.[position]);
-				if (part !== void 0) content.push(part);
-			}
-		}
-		if (content.length === 0) content.push({
-			type: "text",
-			text: TRIMMED_TURN_TEXT
-		});
-		out.push({
-			role: "assistant",
-			content
-		});
 	}
-	flushBatch();
-	flushPending();
-	flushUpdates();
-	return out;
+	return turns;
 }
 /**
-* The parts one mid-history message contributes when the route declared
-* mid-history changes: prompt text as itself, and each tool change as the
-* reference this protocol spells. Any other block is refused by name rather
-* than dropped — a message the endpoint cannot read in full must not look like
-* a request that carried it.
-* @param message - developer or system message from the durable history.
-* @returns the parts to queue, empty when the message carried nothing.
-* @throws LlmError `UNSUPPORTED_CONTENT` naming a block this role cannot carry.
-*/
-function systemParts(message) {
-	const parts = [];
-	for (const block of message.content) {
-		if (block.type === "text") {
-			if (block.text.length > 0) parts.push({
-				type: "text",
-				text: block.text
-			});
-			continue;
-		}
-		if (block.type === "tool-addition") {
-			parts.push({
-				type: "tool_addition",
-				tool: {
-					type: "tool_reference",
-					name: block.toolName
-				}
-			});
-			continue;
-		}
-		if (block.type === "tool-removal") {
-			parts.push({
-				type: "tool_removal",
-				tool: {
-					type: "tool_reference",
-					name: block.toolName
-				}
-			});
-			continue;
-		}
-		throw new LlmError(`llm-service-lite: a mid-history system message carries a ${block.type} block, which this protocol reads only as prompt text or a tool reference`, "UNSUPPORTED_CONTENT");
-	}
-	return parts;
-}
-/**
-* The effective output cap: the request's own, else the profile's override,
-* else the model's configured default, else the cap its family documents.
-* This protocol requires the field, so it is always sent — and a model no
-* family speaks for falls back to the conservative unmatched default.
-*/
-function effectiveMaxTokens(profile, model, options) {
-	if (options.maxTokens !== void 0) return options.maxTokens;
-	const override = profile.extraBody["max_tokens"];
-	if (typeof override === "number") return override;
-	return model.defaults.maxTokens ?? anthropicMaxTokensOf(model.id);
-}
-/** Extended thinking's documented floor; a smaller budget is rejected outright. */
-const MIN_THINKING_BUDGET = 1024;
-/**
-* Extended-thinking budget for the given output cap: thinking and answer share
-* `max_tokens`, so the budget leaves the answer room — an eighth of the cap, at
-* least the floor — instead of asking for a budget that leaves none. A cap too
-* small for the floor asks for the largest budget below it, which the endpoint
-* rejects by name rather than silently truncating the answer.
-* @param maxTokens - effective output cap of this request.
-* @returns the budget to declare.
-*/
-function extendedThinkingBudget(maxTokens) {
-	const budget = maxTokens - Math.max(MIN_THINKING_BUDGET, Math.floor(maxTokens / 8));
-	if (budget >= MIN_THINKING_BUDGET) return budget;
-	return Math.min(MIN_THINKING_BUDGET, Math.max(1, maxTokens - 1));
-}
-/**
-* The reasoning fields this request declares.
+* One outgoing call id no earlier turn in this request used.
 *
-* The harness exposes one selector, so the level the caller picked decides
-* both spellings: an effort level becomes `output_config.effort`, and a
-* thinking mode becomes the `thinking` block. A model that declares efforts but
-* no mode sends only the effort — the endpoint's own default then applies — and
-* a request that selected nothing sends neither field, because a capability the
-* profile did not declare is not one this adapter invents.
-* @param model - the route's declared facts for this model.
-* @param level - the wire meaning of the selected level.
-* @param maxTokens - effective output cap, which bounds an extended budget.
-* @returns fields to merge into the request body.
+* The wires read a reused call id as the same call — the Messages wire drops
+* every occurrence after the first together with its result — so a call a
+* later turn shares with an earlier one is given a suffixed id for this
+* request alone. The durable block and the replay metadata keep the id the
+* provider issued.
+*
+* @param id - the durable call id.
+* @param used - outgoing ids already handed out; the chosen one is added.
+* @returns the outgoing id.
 */
-function thinkingFields(model, level, maxTokens) {
-	if (level.thinking !== true) return {};
-	const mode = level.mode ?? (model.thinking.includes("adaptive") ? "adaptive" : model.thinking.includes("enabled") ? "enabled" : void 0);
+function outgoingCallId(id, used) {
+	if (!used.has(id)) {
+		used.add(id);
+		return id;
+	}
+	let suffix = 2;
+	while (used.has(`${id}_${suffix}`)) suffix += 1;
+	const unique = `${id}_${suffix}`;
+	used.add(unique);
+	return unique;
+}
+/**
+* The system message one durable turn states, when it states one this plugin
+* carries: its prompt text and, for a route that declared mid-history tool
+* updates, the references that activate or deactivate a declared tool.
+*
+* @param message - a `system` or `developer` turn.
+* @returns the library's system message, or undefined when the turn carries nothing.
+* @throws LlmError `UNSUPPORTED_CONTENT` when the turn carries a block a system role cannot.
+*/
+function systemMessageOf(message) {
+	const text = textOf(message);
+	const add = [];
+	const remove = [];
+	for (const block of message.content) if (block.type === "tool-addition") add.push(block.toolName);
+	else if (block.type === "tool-removal") remove.push(block.toolName);
+	else if (block.type !== "text" && block.type !== "reasoning") throw new LlmError(`llm-service-lite: a ${message.role} message carries a ${block.type} block, which a system role cannot carry`, "UNSUPPORTED_CONTENT");
+	if (text.length === 0 && add.length === 0 && remove.length === 0) return void 0;
 	return {
-		...level.effort === void 0 ? {} : { output_config: { effort: level.effort } },
-		...mode === void 0 ? {} : { thinking: mode === "adaptive" ? {
-			type: "adaptive",
-			display: "summarized"
-		} : {
-			type: "enabled",
-			budget_tokens: extendedThinkingBudget(maxTokens)
+		role: "system",
+		...text.length === 0 ? {} : { content: text },
+		...add.length === 0 && remove.length === 0 ? {} : { toolChanges: {
+			add,
+			remove
 		} }
 	};
 }
 /**
-* Whether the leading system message supplies the prompt — which is also what
-* removes it from the conversation, because this protocol reads its prompt in a
-* top-level field rather than as a turn.
-* @param options - the assembled request.
-* @returns whether the first history message is that system message.
-*/
-function usesLeadingSystem$1(options) {
-	if (options.system !== void 0 && options.system.length > 0) return false;
-	return options.messages[0]?.role === "system";
-}
-/**
-* The top-level `system` field: the request's own prompt, else the leading
-* system message. Cache breakpoints are marked on it when the route declares
-* prompt caching, which is what pins the stable prefix of every later request.
-*/
-function systemField(options, caching) {
-	const [first] = options.messages;
-	const text = usesLeadingSystem$1(options) && first !== void 0 ? textOf$2(first) : options.system;
-	if (text === void 0 || text.length === 0) return {};
-	if (!caching) return { system: text };
-	return { system: [{
-		type: "text",
-		text,
-		cache_control: { type: "ephemeral" }
-	}] };
-}
-/**
-* Assemble the HTTP request for one Messages call.
+* The reasoning one assistant turn replays, when it may be replayed at all.
 *
-* @param profile - resolved route.
+* A turn from another provider keeps its text in the history but sends no
+* reasoning: the signature it carries is bound to the provider that issued it,
+* and a foreign signature is refused rather than ignored. An Anthropic turn is
+* additionally refused when nothing signed survives, because that protocol
+* rejects a thinking block without its signature.
+*
+* @param message - the assistant turn.
+* @param profile - the route the request is sent on.
 * @param model - the route's declared facts for this model.
-* @param options - the assembled request.
-* @param apiKey - resolved credential, when the route authenticates.
-* @param versions - prepared request images, keyed by durable attachment id.
-* @returns endpoint, headers, and serialized body.
+* @param replayed - replay entries by block position, when the turn has any.
+* @returns the library's reasoning value, or undefined to send none.
 */
-function anthropicRequest(profile, model, options, apiKey, versions = /* @__PURE__ */ new Map()) {
-	const caching = profile.promptCaching;
-	const level = reasoningLevelOf(model, reasoningLevelFor(model, options.reasoningEffort));
-	const maxTokens = effectiveMaxTokens(profile, model, options);
-	const tools = options.tools === void 0 || options.tools.length === 0 || !model.tools ? [] : options.tools;
-	const temperature = options.temperature ?? model.defaults.temperature;
-	const body = {
-		...profile.extraBody,
-		model: options.model,
-		max_tokens: maxTokens,
-		stream: true,
-		...temperature === void 0 ? {} : { temperature },
-		...model.defaults.topP === void 0 ? {} : { top_p: model.defaults.topP },
-		...model.defaults.topK === void 0 ? {} : { top_k: model.defaults.topK },
-		...options.stop === void 0 || options.stop.length === 0 ? {} : { stop_sequences: [...options.stop] },
-		...systemField(options, caching),
-		messages: toAnthropicMessages(options, profile.provider, model, versions),
-		...thinkingFields(model, level, maxTokens),
-		...tools.length === 0 ? {} : { tools: tools.map((tool, index) => ({
-			name: tool.name,
-			description: tool.description,
-			input_schema: tool.parameters,
-			...tool.deferLoading === true ? { defer_loading: true } : {},
-			...caching && index === tools.length - 1 ? { cache_control: { type: "ephemeral" } } : {}
-		})) }
-	};
-	return {
-		url: `${profile.baseURL.replace(/\/+$/u, "")}/messages`,
-		headers: {
-			...attributionHeaders(),
-			"content-type": "application/json",
-			accept: "text/event-stream",
-			"anthropic-version": ANTHROPIC_VERSION$1,
-			...profile.headers,
-			...apiKey === void 0 || apiKey.length === 0 ? {} : {
-				"x-api-key": apiKey,
-				authorization: `Bearer ${apiKey}`
-			}
-		},
-		body: JSON.stringify(body)
-	};
-}
-//#endregion
-//#region lib/types/errors.js
-/**
-* Provider-failure classification.
-*
-* OWC classifies a failure by HTTP status and provider error text before it
-* decides whether to retry; the harness classifies by a stable error code and
-* lets the agent's recovery layer decide. The translation keeps OWC's
-* judgement about which failures are worth repeating and adds the two
-* provider-neutral codes the harness can act on beyond retrying: an exhausted
-* quota is terminal rather than a rate limit, and an oversized request is what
-* triggers a forced compaction instead of a doomed retry.
-*
-* @module dsh-llm-service-lite/errors
-*/
-/** Response headers a provider uses to name a request across support tickets. */
-const REQUEST_ID_HEADERS = [
-	"request-id",
-	"x-request-id",
-	"x-deepseek-request-id"
-];
-/**
-* Provider wordings the shared harness classifiers do not cover.
-*
-* The harness's `isContextWindowExceededError` deliberately matches the
-* provider-neutral phrasings ("maximum context length", "too long for this
-* model/context"). Anthropic spells the same condition as
-* `prompt is too long: 208310 tokens > 200000 maximum` and its request
-* byte-size limit as `request_too_large`; neither contains the word
-* "context". The harness's own Anthropic-capable adapter recognises both
-* (pi-ai `utils/overflow`), so missing them here would leave the compaction
-* recovery path unreachable on a Messages route.
-*/
-const PROVIDER_CONTEXT_OVERFLOW = /prompt (?:is )?too long|request_too_large|input is too long for (?:the )?requested model/iu;
-/** Anthropic spells an exhausted account balance this way; the shared quota patterns do not. */
-const PROVIDER_QUOTA_EXHAUSTED = /credit balance is too low/iu;
-/**
-* Joined provider error code, type, and message text used by the classifiers.
-* @param raw - the provider's error body or error object, as received.
-* @returns the distinct non-empty text parts, joined by one space.
-*/
-function errorDetail(raw) {
-	const envelope = typeof raw === "object" && raw !== null ? raw : {};
-	const error = typeof envelope.error === "object" && envelope.error !== null ? envelope.error : envelope;
-	const parts = [
-		error.code,
-		error.type,
-		error.message,
-		envelope.message
-	].filter((value) => typeof value === "string" && value.length > 0);
-	return [...new Set(parts)].join(" ");
-}
-/**
-* Human-readable message from a provider error body, with a status-based fallback.
-* @param raw - the provider's error body or error object, as received.
-* @param status - HTTP status when the failure carried one.
-* @returns the provider's own message, or a status-based diagnostic.
-*/
-function errorMessage(raw, status) {
-	const envelope = typeof raw === "object" && raw !== null ? raw : {};
-	const error = typeof envelope.error === "object" && envelope.error !== null ? envelope.error : envelope;
-	if (typeof error.message === "string" && error.message.length > 0) return error.message;
-	if (typeof envelope.message === "string" && envelope.message.length > 0) return envelope.message;
-	return `llm-service-lite: provider request failed (${status === void 0 ? "stream error" : status})`;
-}
-/**
-* Provider-requested retry delay, in milliseconds.
-* `Retry-After` is either a delay in seconds or an HTTP date; both spellings
-* appear in the wild, and a date already in the past yields no delay.
-*/
-function retryAfterMs(headers) {
-	const value = headers?.get("retry-after");
-	if (value === null || value === void 0) return void 0;
-	const delay = /^\d+(?:\.\d+)?$/u.test(value) ? Number(value) * 1e3 : Date.parse(value) - Date.now();
-	return Number.isFinite(delay) && delay > 0 ? delay : void 0;
-}
-/** Provider request id when the response names one. */
-function requestIdOf(headers) {
-	for (const header of REQUEST_ID_HEADERS) {
-		const value = headers?.get(header);
-		if (value !== null && value !== void 0 && value.length > 0) return value;
+function reasoningOf(message, profile, model, replayed) {
+	if (model.replayExplicitOff === true) return void 0;
+	if (message.source.provider !== profile.provider) return void 0;
+	const replayBaseURL = message.source.replayState?.response?.baseURL;
+	if (replayBaseURL !== void 0 && !sameEndpoint(replayBaseURL, profile.baseURL)) return void 0;
+	const hasToolCalls = message.content.some((block) => block.type === "tool-call");
+	const texts = [];
+	const signedTexts = [];
+	const entries = [];
+	for (const [position, block] of message.content.entries()) {
+		if (block.type !== "reasoning") continue;
+		texts.push(block.text);
+		const entry = replayed?.[position];
+		if (entry?.kind !== "reasoning") continue;
+		signedTexts.push(block.text);
+		entries.push(entry.thinking);
 	}
-}
-/** Structured provider facts every classified failure carries when the transport observed them. */
-function providerFacts(status, headers) {
-	const retryAfter = retryAfterMs(headers);
-	const requestId = requestIdOf(headers);
-	return {
-		...status === void 0 ? {} : { status },
-		...retryAfter === void 0 ? {} : { providerRetryAfterMs: retryAfter },
-		...requestId === void 0 ? {} : { requestId: ProviderRequestId(requestId) }
-	};
-}
-/**
-* Classify one provider failure into the harness's stable error vocabulary.
-*
-* @param raw - decoded error body, or an in-band error event.
-* @param status - HTTP status when the failure preceded streaming.
-* @param headers - response headers, for `Retry-After` and the request id.
-* @returns the classified failure, carrying any provider-requested delay.
-*/
-function classifyFailure(raw, status, headers) {
-	const detail = errorDetail(raw);
-	const message = errorMessage(raw, status);
-	const facts = providerFacts(status, headers);
-	if (status === 401 || status === 403) return new LlmError(message, "AUTH", facts);
-	if (isQuotaExceededError(detail) || PROVIDER_QUOTA_EXHAUSTED.test(detail) || status === 402) return new LlmError(message, "QUOTA", facts);
-	if (isContextWindowExceededError(detail) || PROVIDER_CONTEXT_OVERFLOW.test(detail)) return new LlmError(message, "CONTEXT_WINDOW_EXCEEDED", facts);
-	if (status === 408 || status === 502 || status === 504) return new LlmError(message, "TRANSPORT", facts);
-	if (status === 429) return new LlmError(message, "RATE_LIMIT", facts);
-	if (status === 529 || status !== void 0 && status >= 500) return new LlmError(message, "SERVER", facts);
-	if (status === 404 || status === 400 || status === 409 || status === 413 || status === 422) return new LlmError(message, "INVALID_REQUEST", facts);
-	if (status !== void 0) return new LlmError(message, `HTTP_${status}`, facts);
-	if (/rate[_-]?limit/iu.test(detail)) return new LlmError(message, "RATE_LIMIT", facts);
-	if (/authentication|permission|unauthor/iu.test(detail)) return new LlmError(message, "AUTH", facts);
-	if (/invalid[_-]?request/iu.test(detail)) return new LlmError(message, "INVALID_REQUEST", facts);
-	return new LlmError(message, "SERVER", facts);
+	if (texts.length === 0) return void 0;
+	const combined = combineReasoning(signedTexts, entries);
+	if (combined !== void 0) {
+		// DSH-Android (patch 17): tool-call turns always echo the reasoning field that arrived; a turn
+		// with no tool call echoes only when the route declares replay. Explicit replayReasoning:false
+		// was handled above. The recorded field/shape travels with the value for the wire serializer.
+		if (!hasToolCalls && model.replayReasoning !== true) return void 0;
+		const recorded = entries.find((entry) => Array.isArray(entry?.fields) || Array.isArray(entry?.details));
+		const value = {
+			...combined,
+			...signedTexts.length === texts.length ? {} : { text: texts.join("\n") },
+			...recorded?.fields === void 0 ? {} : { fields: recorded.fields },
+			...recorded?.details === void 0 ? {} : { details: recorded.details }
+		};
+		if (profile.interfaceType !== "anthropic-messages") return value;
+		return value.blocks?.some((block) => block.type === "redacted_thinking" || block.type === "thinking" && block.signature !== void 0 && block.signature.length > 0) === true ? value : void 0;
+	}
+	return hasToolCalls && model.replayReasoning !== true ? void 0 : model.replayReasoning && profile.interfaceType !== "anthropic-messages" ? { text: reasoningTextOf(message) } : void 0;
 }
 /**
-* Classify a transport-level throw that never produced an HTTP status: the
-* shapes OWC treats as retryable network failures, an upstream cancellation,
-* and everything else as a failure the recovery layer will not repeat.
+* The content of one assistant turn, carrying the signatures a wire asked to
+* see again.
 *
-* @param error - the thrown value.
-* @param aborted - the caller's own signal, to distinguish cancellation from failure.
-* @returns the classified failure.
+* Text joins into one string — a parts array of plain text buys nothing — until
+* a replayed signature appears, at which point every text block travels as its
+* own part, in block order, so each signature stays with the words it signed.
+* A block whose signature this adapter never stored is still carried as a part;
+* only the signed ones are marked.
+*
+* @param message - the assistant turn.
+* @param replayed - replay entries by block position, when the turn has any.
+* @returns the library's content value, or undefined when the turn has no text.
 */
-function classifyTransport(error, aborted) {
-	if (error instanceof LlmError) return error;
-	if (aborted) return new LlmError("llm-service-lite: request aborted", "ABORTED", { cause: error });
-	const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
-	return error instanceof TypeError || [
-		"ECONNRESET",
-		"ECONNREFUSED",
-		"ETIMEDOUT",
-		"EAI_AGAIN",
-		"UND_ERR_SOCKET",
-		"UND_ERR_CONNECT_TIMEOUT"
-	].includes(code) ? new LlmError("llm-service-lite: provider transport failed", "TRANSPORT", { cause: error }) : new LlmError("llm-service-lite: provider request failed", "UNKNOWN", { cause: error });
-}
-//#endregion
-//#region lib/types/anthropic-stream.js
-/**
-* Translation of one Messages event stream into the harness's chunk
-* vocabulary.
-*
-* The provider streams an event protocol rather than a list of deltas: a
-* content block opens with its identity and closes with an explicit stop, a
-* tool call's arguments arrive as fragments of a JSON string, and the terminal
-* events carry the stop reason and the token accounting. The translator owns
-* three things the provider does not: block identity and ordering, tool-call
-* assembly across fragments, and the difference between a stream that ended and
-* one that was cut off.
-*
-* It also owns the replay metadata this protocol needs and the harness has no
-* field for: signed thinking blocks must be returned unchanged on the next
-* request, so their signatures ride along as adapter-private state on the
-* assistant message and are read back by the request path.
-*
-* @module dsh-llm-service-lite/anthropic-stream
-*/
-/** A JSON object field, or an empty one when the provider sent something else. */
-function asRecord$1(value) {
-	return typeof value === "object" && value !== null && !Array.isArray(value) ? value : {};
-}
-/** The block index of a stream event, which every block-scoped event carries. */
-function blockIndexOf(event) {
-	const index = event["index"];
-	if (typeof index !== "number" || !Number.isSafeInteger(index)) throw new LlmError("llm-service-lite: anthropic-messages stream event carries no block index", "MALFORMED_RESPONSE");
-	return index;
-}
-/** One counter of a usage report; a present but unusable value is a malformed response, not a zero. */
-function countOf$1(usage, field) {
-	const value = usage[field];
-	if (value === void 0) return void 0;
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new LlmError(`llm-service-lite: anthropic-messages stream reported an invalid ${field}`, "MALFORMED_RESPONSE");
-	return value;
+function assistantTextOf(message, replayed) {
+	const parts = [];
+	let plain = "";
+	let signed = false;
+	for (const [position, block] of message.content.entries()) {
+		if (block.type !== "text" || block.text.length === 0) continue;
+		const entry = replayed?.[position];
+		const signature = entry?.kind === "text" ? entry.signature : void 0;
+		if (signature !== void 0) signed = true;
+		parts.push({
+			type: "text",
+			text: block.text,
+			...signature === void 0 ? {} : { signature }
+		});
+		plain += block.text;
+	}
+	if (parts.length === 0) return void 0;
+	return signed ? parts : plain;
 }
 /**
-* Merge one usage report into the counters so far: this protocol reports input
-* tokens when the message starts and the final output count when it ends, so
-* each report contributes only the fields it carries.
-* @param usage - the report's usage object.
-* @param previous - counters from earlier reports.
-* @returns the merged counters.
-*/
-function mergeUsage(usage, previous) {
-	return {
-		input: countOf$1(usage, "input_tokens") ?? previous?.input,
-		output: countOf$1(usage, "output_tokens") ?? previous?.output,
-		cacheRead: countOf$1(usage, "cache_read_input_tokens") ?? previous?.cacheRead,
-		cacheWrite: countOf$1(usage, "cache_creation_input_tokens") ?? previous?.cacheWrite
-	};
-}
-/**
-* The harness's disjoint token accounting for one completed stream.
+* Translate the durable history into the library's message list.
 *
-* This protocol's `input_tokens` counts uncached input only, with cache reads
-* and cache writes reported beside it, which is exactly the harness's split; a
-* report that never reached both counts is omitted rather than half-filled.
-* @param counters - merged counters, when the stream reported any.
-* @returns token usage, or undefined when the stream reported none.
+* @param options - the assembled request.
+* @param profile - the route the request is sent on.
+* @param model - the route's declared facts for this model.
+* @param versions - prepared request images, keyed by durable attachment id.
+* @returns conversation messages in order, and the leading system prompt when the
+*   request's first turn carried it.
 */
-function usageOf$2(counters) {
-	if (counters?.input === void 0 || counters.output === void 0) return void 0;
-	const cacheRead = counters.cacheRead ?? 0;
-	const cacheWrite = counters.cacheWrite ?? 0;
-	return {
-		inputTokens: counters.input,
-		outputTokens: counters.output,
-		totalTokens: counters.input + counters.output + cacheRead + cacheWrite,
-		cacheReadTokens: cacheRead,
-		cacheWriteTokens: cacheWrite
-	};
-}
-/**
-* The harness finish reason for one provider stop reason.
-*
-* This protocol names more reasons than the harness has kinds, and a reason
-* this build does not know is still a finished turn: the calls it made decide
-* whether it stopped for them, which is what the harness routes on.
-* @param stopReason - provider reason the stream reported.
-* @param hasToolCalls - whether the response carried a tool call.
-* @returns the finish reason.
-*/
-function finishReasonOf$2(stopReason, hasToolCalls) {
-	if (stopReason === "tool_use") return { kind: "tool-calls" };
-	if (stopReason === "max_tokens") return { kind: "max-tokens" };
-	if (stopReason === "end_turn" || stopReason === "stop_sequence" || stopReason === "refusal" || stopReason === "pause_turn") return { kind: "stop" };
-	return hasToolCalls ? { kind: "tool-calls" } : { kind: "stop" };
-}
-/** The assembled block one closed stream block contributes. */
-function blockOf(block) {
-	if (block.kind === "tool_use") return {
-		type: "tool-call",
-		id: ToolCallId(block.id),
-		name: block.name,
-		arguments: block.arguments
-	};
-	if (block.kind === "text") return {
-		type: "text",
-		text: block.text
-	};
-	return {
-		type: "reasoning",
-		text: block.kind === "redacted_thinking" ? "" : block.text
-	};
-}
-/**
-* Translate one Messages event stream into harness chunks.
-*
-* @param events - decoded JSON events in arrival order.
-* @param sawSentinel - reports whether the transport delivered an end-of-stream
-*   sentinel; a gateway may append one this protocol does not define, and the
-*   stream's own `message_stop` is the terminal event either way.
-* @returns the chunk stream, ending with exactly one terminal `finish`.
-* @throws LlmError when the stream carries an in-band provider error, when it
-*   was cut off, or when it ended without a stop reason.
-*/
-async function* translateAnthropicStream(events, sawSentinel) {
-	const open = /* @__PURE__ */ new Map();
-	const replay = [];
-	let nextIndex = 0;
-	let stopReason;
-	let responseId;
-	let sawMessageStop = false;
-	let sawOutput = false;
-	let counters;
-	for await (const event of events) {
-		const type = event["type"];
-		if (type === "error") throw classifyFailure(event, void 0);
-		if (type === "message_start") {
-			const message = asRecord$1(event["message"]);
-			const id = message["id"];
-			if (typeof id === "string" && id.length > 0) responseId = id;
-			const usage = message["usage"];
-			if (usage !== void 0) counters = mergeUsage(asRecord$1(usage), counters);
-			continue;
-		}
-		if (type === "content_block_start") {
-			const block = asRecord$1(event["content_block"]);
-			const kind = block["type"];
-			if (kind !== "text" && kind !== "thinking" && kind !== "redacted_thinking" && kind !== "tool_use") continue;
-			const id = typeof block["id"] === "string" ? block["id"] : "";
-			if (kind === "tool_use" && id.length === 0) throw new LlmError("llm-service-lite: anthropic-messages stream opened a tool call without an id", "MALFORMED_RESPONSE");
-			const initialText = typeof block["text"] === "string" ? block["text"] : "";
-			const initialThinking = typeof block["thinking"] === "string" ? block["thinking"] : "";
-			const initialInput = kind === "tool_use" ? asRecord$1(block["input"]) : {};
-			const seedArguments = Object.keys(initialInput).length === 0 ? void 0 : JSON.stringify(initialInput);
-			const opened = {
-				index: nextIndex,
-				kind,
-				text: kind === "text" ? initialText : kind === "thinking" ? initialThinking : "",
-				arguments: "",
-				seedArguments,
-				id,
-				name: typeof block["name"] === "string" ? block["name"] : "",
-				signature: typeof block["signature"] === "string" ? block["signature"] : "",
-				data: typeof block["data"] === "string" ? block["data"] : ""
-			};
-			nextIndex += 1;
-			open.set(blockIndexOf(event), opened);
-			replay.push(kind === "tool_use" ? { type: "tool-call" } : kind === "text" ? { type: "text" } : { type: "reasoning" });
-			yield {
-				type: "block-start",
-				index: opened.index,
-				blockType: kind === "tool_use" ? "tool-call" : kind === "text" ? "text" : "reasoning"
-			};
-			if (kind !== "tool_use") {
-				if (kind === "redacted_thinking") {
-					sawOutput = true;
-					continue;
-				}
-				if (opened.text.length > 0) {
-					sawOutput = true;
-					yield kind === "text" ? {
-						type: "text-delta",
-						index: opened.index,
-						text: opened.text
-					} : {
-						type: "reasoning-delta",
-						index: opened.index,
-						text: opened.text
-					};
-				}
-				continue;
+function toMessages(options, profile, model, versions, echoDisabled = false) {
+	const encoded = /* @__PURE__ */ new Map();
+	const turns = turnsOf(options.messages, versions, encoded);
+	const usedIds = /* @__PURE__ */ new Set();
+	const out = [];
+	let system = options.system;
+	for (const [index, message] of options.messages.entries()) switch (message.role) {
+		case "system": {
+			if (index === 0) {
+				system = textOf(message);
+				break;
 			}
-			sawOutput = true;
-			yield {
-				type: "tool-call-delta",
-				index: opened.index,
-				id: ToolCallId(opened.id),
-				name: opened.name,
-				argumentsDelta: ""
-			};
-			continue;
+			const stated = systemMessageOf(message);
+			if (stated !== void 0) out.push(stated);
+			break;
 		}
-		if (type === "content_block_delta") {
-			const opened = open.get(blockIndexOf(event));
-			const delta = asRecord$1(event["delta"]);
-			const deltaType = delta["type"];
-			if (opened === void 0) continue;
-			if (deltaType === "signature_delta") {
-				if (typeof delta["signature"] === "string") opened.signature += delta["signature"];
-				continue;
-			}
-			if (opened.kind === "text" && deltaType === "text_delta" && typeof delta["text"] === "string" && delta["text"].length > 0) {
-				sawOutput = true;
-				opened.text += delta["text"];
-				yield {
-					type: "text-delta",
-					index: opened.index,
-					text: delta["text"]
-				};
-				continue;
-			}
-			if (opened.kind === "thinking" && deltaType === "thinking_delta" && typeof delta["thinking"] === "string" && delta["thinking"].length > 0) {
-				sawOutput = true;
-				opened.text += delta["thinking"];
-				yield {
-					type: "reasoning-delta",
-					index: opened.index,
-					text: delta["thinking"]
-				};
-				continue;
-			}
-			if (opened.kind === "tool_use" && deltaType === "input_json_delta" && typeof delta["partial_json"] === "string") {
-				opened.arguments += delta["partial_json"];
-				yield {
-					type: "tool-call-delta",
-					index: opened.index,
-					id: ToolCallId(opened.id),
-					argumentsDelta: delta["partial_json"]
-				};
-			}
-			continue;
+		case "developer": {
+			const stated = systemMessageOf(message);
+			if (stated !== void 0) out.push(stated);
+			break;
 		}
-		if (type === "content_block_stop") {
-			const providerIndex = blockIndexOf(event);
-			const opened = open.get(providerIndex);
-			if (opened === void 0) continue;
-			open.delete(providerIndex);
-			if (opened.kind === "tool_use" && opened.arguments.length === 0) opened.arguments = opened.seedArguments ?? "{}";
-			const entry = replay[opened.index];
-			if (entry?.type === "reasoning" && opened.kind === "thinking" && opened.signature.length > 0) entry.signature = opened.signature;
-			if (entry?.type === "reasoning" && opened.kind === "redacted_thinking") entry.redacted = opened.data;
-			yield {
-				type: "block-end",
-				index: opened.index,
-				block: blockOf(opened)
-			};
-			continue;
+		case "user": {
+			const content = contentOf(message.content, versions, encoded);
+			if (content !== void 0) out.push({
+				role: "user",
+				content
+			});
+			break;
 		}
-		if (type === "message_delta") {
-			const reason = asRecord$1(event["delta"])["stop_reason"];
-			if (typeof reason === "string" && reason.length > 0) stopReason = reason;
-			const usage = event["usage"];
-			if (usage !== void 0) counters = mergeUsage(asRecord$1(usage), counters);
-			continue;
-		}
-		if (type === "message_stop") {
-			sawMessageStop = true;
+		case "assistant": {
+			const replayed = replayEntriesOf(message.source.replayState);
+			// DSH-Android (patch 17): per-call extra_content is bound to the route and endpoint that issued it,
+			// like reasoning: never send a gateway's thought signature to a moved base URL or another provider.
+			const replayBaseURL = message.source.replayState?.response?.baseURL;
+			const sameReplayRoute = message.source.provider === profile.provider && (replayBaseURL === void 0 || sameEndpoint(replayBaseURL, profile.baseURL));
+			const text = assistantTextOf(message, replayed);
+			const seen = /* @__PURE__ */ new Set();
+			const calls = message.content.flatMap((block, position) => {
+				if (block.type !== "tool-call") return [];
+				const durable = String(block.id);
+				if (seen.has(durable)) return [];
+				seen.add(durable);
+				const entry = replayed?.[position];
+				return [{
+					block,
+					durable,
+					id: outgoingCallId(durable, usedIds),
+					replay: entry?.kind === "tool-call" ? entry : void 0
+				}];
+			});
+			const reasoning = echoDisabled ? void 0 : reasoningOf(message, profile, model, replayed);
+			// DSH-Android (patch 23): a Responses function_call item keeps its provider id (`fc_...`) only
+			// when the turn's reasoning item is replayed verbatim; otherwise old history is sent without
+			// provider item ids (pairing by call_id is unchanged) so OpenAI cannot refuse it.
+			const keepItemIds = profile.interfaceType !== "openai-responses" || reasoning !== void 0;
+			if (text !== void 0 || calls.length > 0 || reasoning !== void 0) out.push({
+				role: "assistant",
+				...text === void 0 ? {} : { content: text },
+				...calls.length === 0 ? {} : { toolCalls: calls.map((call) => ({
+					id: call.id,
+					name: call.block.name,
+					input: toolInputOf(call.block.arguments),
+					...call.replay?.signature === void 0 ? {} : { signature: call.replay.signature },
+					// DSH-Android (patch 23): Responses reads `itemId` for the function_call's `id`, Gemini reads
+					// `providerId`; carry both for the replayed server id.
+					...call.replay?.providerId === void 0 || !keepItemIds ? {} : {
+						providerId: call.replay.providerId,
+						...(profile.interfaceType === "openai-responses" ? { itemId: call.replay.providerId } : {})
+					},
+					// DSH-Android (patch 17): echo per-call extra_content (Gemini thought signature) on the chat wire.
+					...call.replay?.extraContent === void 0 || profile.interfaceType !== "openai-chat-completions" || !sameReplayRoute ? {} : { extraContent: call.replay.extraContent }
+				})) },
+				...reasoning === void 0 ? {} : { reasoning }
+			});
+			else if (profile.interfaceType === "anthropic-messages") out.push({
+				role: "assistant",
+				content: TRIMMED_TURN_TEXT
+			});
+			const results = turns.get(index);
+			for (const call of calls) {
+				const result = results?.get(call.durable);
+				out.push({
+					role: "tool",
+					toolCallId: call.id,
+					name: call.block.name,
+					content: result?.content ?? "Tool result missing: this call did not complete.",
+					...result?.isError === true ? { isError: true } : {}
+				});
+			}
 			break;
 		}
 	}
-	if (open.size > 0) throw new LlmError("llm-service-lite: anthropic-messages stream ended inside a content block", "TRANSPORT");
-	if (!sawMessageStop && !sawSentinel()) throw new LlmError("llm-service-lite: anthropic-messages stream ended before a terminal event", "TRANSPORT");
-	if (!sawOutput) throw new LlmError("llm-service-lite: anthropic-messages response carried no content", "EMPTY_RESPONSE");
-	if (stopReason === void 0) throw new LlmError("llm-service-lite: anthropic-messages stream ended without a stop reason", "TRANSPORT");
-	if (stopReason === "model_context_window_exceeded") throw new LlmError("llm-service-lite: anthropic-messages reported that the model context window was exceeded", CONTEXT_WINDOW_EXCEEDED_CODE);
-	const finish = finishReasonOf$2(stopReason, replay.some((entry) => entry.type === "tool-call"));
-	const usage = usageOf$2(counters);
-	if (usage !== void 0) yield {
+	return {
+		system: system === void 0 || system.length === 0 ? void 0 : system,
+		messages: out
+	};
+}
+/**
+* The argument object one durable call states.
+*
+* The durable block holds the raw JSON string the provider streamed, which is
+* usually complete but is empty for a call whose arguments never streamed.
+* An unparseable string becomes `{}` rather than a failed request: the call
+* still reaches the endpoint as a call, and a model tool that requires an
+* argument reports it.
+*
+* @param argumentsJson - raw JSON string.
+* @returns the parsed argument object.
+*/
+function toolInputOf(argumentsJson) {
+	if (argumentsJson.trim().length === 0) return {};
+	try {
+		const parsed = JSON.parse(argumentsJson);
+		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+	} catch (_invalidJson) {
+		return {};
+	}
+}
+/**
+* Assemble the library request for one call.
+*
+* @param options - the assembled request.
+* @param profile - the route the request is sent on.
+* @param model - the route's declared facts for this model.
+* @param versions - prepared request images, keyed by durable attachment id.
+* @param signal - cancellation for the whole call.
+* @returns the library request.
+*/
+function chatRequestOf(options, profile, model, versions, signal, echoDisabled = false) {
+	const { system, messages } = toMessages(options, profile, model, versions, echoDisabled);
+	const level = reasoningLevelOf(model, reasoningLevelFor(model, options.reasoningEffort));
+	const tools = model.tools && options.tools !== void 0 && options.tools.length > 0 ? options.tools.map((tool) => ({
+		name: tool.name,
+		description: tool.description,
+		parameters: tool.parameters,
+		...tool.deferLoading === true ? { deferLoading: true } : {}
+	})) : void 0;
+	const deferredTools = tools?.flatMap((tool) => tool.deferLoading === true ? [tool.name] : []);
+	return {
+		model: model.id,
+		provider: profile.provider,
+		...system === void 0 ? {} : { system },
+		messages,
+		...tools === void 0 ? {} : { tools },
+		...deferredTools === void 0 || deferredTools.length === 0 ? {} : { deferredTools },
+		...level.effort === void 0 ? {} : { effort: level.effort },
+		// DSH-Android (patch 22/23): the Responses wire takes only `reasoning.effort`; `request.thinking`
+		// is refused by @snnh/llm-api there. Chat/Messages keep the switch rule.
+		...profile.interfaceType === "openai-responses" || level.thinking === void 0 || level.effort !== void 0 && model.thinkingStyle === "effort_only" ? {} : { thinking: level.mode === "disabled" ? "disabled" : level.mode ?? "enabled" },
+		...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },
+		...options.temperature === void 0 ? {} : { temperature: options.temperature },
+		...options.stop === void 0 || options.stop.length === 0 ? {} : { stop: [...options.stop] },
+		signal
+	};
+}
+//#endregion
+//#region lib/types/reuse.js
+/**
+* The prefix reuse of one turn.
+* @param usage - the token accounting the turn reported.
+* @param previousPromptTokens - the prompt tokens the previous turn on the same
+*   route and model sent; omitted on a first turn.
+* @returns the split, its share, and the reuse rate when a prefix preceded it.
+*/
+function prefixReuseOf(usage, previousPromptTokens) {
+	const cachedTokens = usage.cacheReadTokens ?? 0;
+	const freshTokens = usage.inputTokens;
+	const promptTokens = cachedTokens + freshTokens;
+	return {
+		cachedTokens,
+		freshTokens,
+		promptTokens,
+		...previousPromptTokens !== void 0 && previousPromptTokens > 0 ? {
+			reusableTokens: previousPromptTokens,
+			rate: cachedTokens / previousPromptTokens,
+			difference: cachedTokens - previousPromptTokens
+		} : {},
+		share: promptTokens === 0 ? 0 : cachedTokens / promptTokens
+	};
+}
+/**
+* Every turn this adapter has streamed, per route and model.
+*
+* Reuse is measured per model: a prefix cache answers for one model's tokenizer
+* and weights, so a route that switched models has no prefix to carry over.
+* Route names are unique on the harness registry, so one ledger describes every
+* route a process serves, whichever plugin instance mounted it.
+*/
+var PrefixReuseLedger = class {
+	/** Totals by route, then by model. */
+	routes = /* @__PURE__ */ new Map();
+	/** Arrival counter that orders `lastRate` across models. */
+	arrivals = 0;
+	/**
+	* Count one turn.
+	* @param provider - the route that served it.
+	* @param model - the model id the turn ran on.
+	* The previous prompt is the last turn recorded for this route and model, not
+	* the caller's previous turn in a conversation: the harness hands an adapter
+	* no session identity, so two conversations interleaved on one route and model
+	* share the slot.
+	* @param usage - the token accounting the turn reported.
+	* @returns this turn's own reuse, measured against the same model's last turn.
+	*/
+	record(provider, model, usage) {
+		let models = this.routes.get(provider);
+		if (models === void 0) {
+			models = /* @__PURE__ */ new Map();
+			this.routes.set(provider, models);
+		}
+		let totals = models.get(model);
+		if (totals === void 0) {
+			totals = {
+				turns: 0,
+				promptTokens: 0,
+				cachedTokens: 0,
+				freshTokens: 0,
+				measuredCachedTokens: 0,
+				measuredReusableTokens: 0,
+				lastShare: 0,
+				lastArrival: -1
+			};
+			models.set(model, totals);
+		}
+		const reuse = prefixReuseOf(usage, totals.previousPromptTokens);
+		this.arrivals += 1;
+		totals.turns += 1;
+		totals.promptTokens += reuse.promptTokens;
+		totals.cachedTokens += reuse.cachedTokens;
+		totals.freshTokens += reuse.freshTokens;
+		totals.lastShare = reuse.share;
+		totals.lastArrival = this.arrivals;
+		if (reuse.reusableTokens !== void 0 && reuse.rate !== void 0) {
+			totals.measuredCachedTokens += reuse.cachedTokens;
+			totals.measuredReusableTokens += reuse.reusableTokens;
+			totals.lastRate = reuse.rate;
+		}
+		totals.previousPromptTokens = reuse.promptTokens;
+		return reuse;
+	}
+	/**
+	* The figures of one route, or of one model on it.
+	* @param provider - the route to read.
+	* @param model - the model to read; omitted folds every model of the route.
+	* @returns the snapshot, or undefined when nothing was recorded yet.
+	*/
+	of(provider, model) {
+		const models = this.routes.get(provider);
+		if (models === void 0) return void 0;
+		if (model !== void 0) {
+			const totals = models.get(model);
+			return totals === void 0 ? void 0 : snapshotOf(provider, model, totals);
+		}
+		const all = [...models.values()];
+		if (all.length === 0) return void 0;
+		return snapshotOf(provider, void 0, all.reduce((sum, totals) => ({
+			turns: sum.turns + totals.turns,
+			promptTokens: sum.promptTokens + totals.promptTokens,
+			cachedTokens: sum.cachedTokens + totals.cachedTokens,
+			freshTokens: sum.freshTokens + totals.freshTokens,
+			measuredCachedTokens: sum.measuredCachedTokens + totals.measuredCachedTokens,
+			measuredReusableTokens: sum.measuredReusableTokens + totals.measuredReusableTokens,
+			...totals.lastRate !== void 0 && totals.lastArrival > sum.lastArrival ? { lastRate: totals.lastRate } : {},
+			lastShare: totals.lastArrival > sum.lastArrival ? totals.lastShare : sum.lastShare,
+			lastArrival: Math.max(sum.lastArrival, totals.lastArrival)
+		}), {
+			turns: 0,
+			promptTokens: 0,
+			cachedTokens: 0,
+			freshTokens: 0,
+			measuredCachedTokens: 0,
+			measuredReusableTokens: 0,
+			lastShare: 0,
+			lastArrival: -1
+		}));
+	}
+	/**
+	* Every route's total, then every model's, in a stable order — the shape a
+	* table or a status line renders directly.
+	* @returns one row per route and one per model, providers and models sorted.
+	*/
+	snapshot() {
+		const rows = [];
+		for (const provider of [...this.routes.keys()].sort()) {
+			const route = this.of(provider);
+			if (route !== void 0) rows.push(route);
+			for (const model of [...this.routes.get(provider)?.keys() ?? []].sort()) {
+				const row = this.of(provider, model);
+				if (row !== void 0) rows.push(row);
+			}
+		}
+		return rows;
+	}
+	/**
+	* Forget every figure.
+	* @param provider - the route to forget; omitted clears all of them.
+	*/
+	clear(provider) {
+		if (provider === void 0) this.routes.clear();
+		else this.routes.delete(provider);
+	}
+};
+/**
+* One set of totals as a display surface reads it.
+* @param provider - the route.
+* @param model - the model, or undefined for the route's total.
+* @param totals - the accumulated figures.
+* @returns the snapshot.
+*/
+function snapshotOf(provider, model, totals) {
+	const measurable = totals.measuredReusableTokens > 0;
+	return {
+		provider,
+		...model === void 0 ? {} : { model },
+		turns: totals.turns,
+		promptTokens: totals.promptTokens,
+		cachedTokens: totals.cachedTokens,
+		freshTokens: totals.freshTokens,
+		reusableTokens: totals.measuredReusableTokens,
+		...measurable ? {
+			rate: totals.measuredCachedTokens / totals.measuredReusableTokens,
+			difference: totals.measuredCachedTokens - totals.measuredReusableTokens
+		} : {},
+		...totals.lastRate === void 0 ? {} : { lastRate: totals.lastRate },
+		share: totals.promptTokens === 0 ? 0 : totals.cachedTokens / totals.promptTokens,
+		lastShare: totals.lastShare
+	};
+}
+//#endregion
+//#region lib/types/stream.js
+/**
+* The library's unified event stream, carried onto the harness chunk protocol.
+*
+* The library reports deltas without block structure — text, thinking, and tool
+* arguments arrive as deltas, and each stream ends with whole-value events —
+* while the harness consumes explicitly opened, closed, and indexed blocks. This
+* module owns that reconstruction and nothing else: it never inspects a provider
+* payload, never decides what a wire is, and never retries.
+*
+* Three of its decisions are worth stating:
+*
+* - **Block order.** An index is allocated the first time a block produces
+*   output, which is the order the harness assembler preserves, so a stream that
+*   reports its whole text after its tool calls still assembles text first.
+* - **Token accounting.** The harness counts disjoint tokens (uncached input
+*   beside cached input); the chat-completions and Responses wires fold cache
+*   hits into their prompt total while the Messages wire reports it separately,
+*   so the subtraction happens only where the wire's own total includes it.
+* - **Replay metadata.** Each reasoning block's provider value is kept as
+*   adapter-private metadata on the terminal `finish`, which is the only place
+*   the harness hands back to the request path; so are the thought signatures
+*   Gemini binds to an answer and to a tool call, and the call id it reuses.
+*
+* @module dsh-llm-service-lite/stream
+*/
+/** A failure that is a malformed provider report rather than a transport problem. */
+function malformed(detail) {
+	return new LlmError(`llm-service-lite: provider returned ${detail}`, "MALFORMED_RESPONSE");
+}
+/**
+* Validate and translate one usage report.
+*
+* The harness contract counts tokens, so an unusable count is a malformed
+* report rather than a number to pass on to the session's accounting.
+*
+* @param usage - the library's usage report.
+* @param cacheInclusiveInput - whether the wire's `inputTokens` already includes cache reads.
+* @returns the harness's accounting.
+* @throws LlmError `MALFORMED_RESPONSE` when a counter is not a non-negative safe integer.
+*/
+function tokenUsageOf(usage, cacheInclusiveInput) {
+	if ([
+		usage.inputTokens,
+		usage.outputTokens,
+		usage.cacheRead,
+		usage.cacheWrite
+	].some((value) => !Number.isSafeInteger(value) || value < 0)) throw malformed("invalid token usage");
+	if (usage.cacheRead > usage.inputTokens && cacheInclusiveInput) throw malformed("invalid cached token usage");
+	const cacheRead = usage.cacheRead;
+	const inputTokens = cacheInclusiveInput ? usage.inputTokens - cacheRead : usage.inputTokens;
+	return {
+		inputTokens,
+		outputTokens: usage.outputTokens,
+		totalTokens: inputTokens + cacheRead + usage.cacheWrite + usage.outputTokens,
+		// DSH-Android (patch 16): the harness usage shape always carries both cache counters (0 when unused);
+		// upstream 0.5.1 omitted a zero counter, which dropped cacheWriteTokens: 0 from the event stream.
+		cacheReadTokens: cacheRead,
+		cacheWriteTokens: usage.cacheWrite
+	};
+}
+/**
+* The harness finish reason one library stop reason becomes.
+* @param stopReason - the library's terminal reason.
+* @returns the harness reason.
+* @throws LlmError `TRANSPORT` when the library reported an incomplete stream.
+*/
+function finishReasonOf(stopReason) {
+	switch (stopReason) {
+		case "end_turn": return { kind: "stop" };
+		case "tool_use": return { kind: "tool-calls" };
+		case "max_tokens": return { kind: "max-tokens" };
+		case "refusal": return { kind: "stop" };
+		default: throw new LlmError("llm-service-lite: the provider stream ended before a terminal event", "TRANSPORT");
+	}
+}
+/**
+* The replay half of one thinking event.
+* @param event - a library `thinking_end` event.
+* @returns the provider value to replay, verbatim.
+*/
+function thinkingOf(event) {
+	// DSH-Android (patch 23): a reasoning item is replayed verbatim only when it carries an encrypted
+	// payload; an item without `encrypted_content` is refused by OpenAI Responses with `store: false`.
+	const encrypted = typeof event.encrypted === "string" && event.encrypted.length > 0 ? event.encrypted : void 0;
+	return {
+		text: event.text,
+		...event.signature === void 0 ? {} : { signature: event.signature },
+		...event.redacted === void 0 ? {} : { redacted: event.redacted },
+		...encrypted === void 0 ? {} : { encrypted },
+		...event.block === void 0 ? {} : { blocks: [event.block] },
+		...encrypted === void 0 || event.item === void 0 ? {} : { item: event.item },
+		// DSH-Android (patch 17): remember the wire field(s)/shape the reasoning arrived in for echo.
+		...Array.isArray(event.fields) && event.fields.length > 0 ? { fields: event.fields } : {},
+		...Array.isArray(event.details) && event.details.length > 0 ? { details: event.details } : {}
+	};
+}
+/**
+* Translate one library event stream into harness chunks.
+*
+* @param events - the library's events, in arrival order.
+* @param context - the route being translated for.
+* @returns the chunk stream, ending with exactly one terminal `finish`.
+* @throws LlmError when the stream carries a failure, ends without a terminal
+*   event, or returns no content at all.
+*/
+async function* translateStream(events, context) {
+	const entries = [];
+	let nextIndex = 0;
+	let text;
+	let reasoning;
+	const tools = /* @__PURE__ */ new Map();
+	let usage;
+	let finish;
+	let stopReason;
+	let sawOutput = false;
+	const openBlock = () => {
+		const block = {
+			index: nextIndex,
+			parts: []
+		};
+		nextIndex += 1;
+		entries.push(null);
+		return block;
+	};
+	/**
+	* Parse one stop reason at the end of the translation, where every block is
+	* already closed; keeping it here means a failed stream surfaces its failure
+	* instead of a finish.
+	*/
+	for await (const event of events) switch (event.type) {
+		case "text_delta":
+			if (event.text.length === 0) break;
+			sawOutput = true;
+			if (text === void 0) {
+				text = openBlock();
+				yield {
+					type: "block-start",
+					index: text.index,
+					blockType: "text"
+				};
+			}
+			text.parts.push(event.text);
+			yield {
+				type: "text-delta",
+				index: text.index,
+				text: event.text
+			};
+			break;
+		case "text_end":
+			if (text === void 0) {
+				if (event.text.length === 0) break;
+				text = openBlock();
+				text.parts.push(event.text);
+				yield {
+					type: "block-start",
+					index: text.index,
+					blockType: "text"
+				};
+			}
+			sawOutput = true;
+			yield {
+				type: "block-end",
+				index: text.index,
+				block: {
+					type: "text",
+					text: text.parts.join("")
+				}
+			};
+			if (event.signature !== void 0 && event.signature.length > 0) entries[text.index] = {
+				kind: "text",
+				signature: event.signature
+			};
+			text = void 0;
+			break;
+		case "thinking_delta":
+			if (event.text.length === 0) break;
+			sawOutput = true;
+			if (reasoning === void 0) {
+				reasoning = openBlock();
+				yield {
+					type: "block-start",
+					index: reasoning.index,
+					blockType: "reasoning"
+				};
+			}
+			reasoning.parts.push(event.text);
+			yield {
+				type: "reasoning-delta",
+				index: reasoning.index,
+				text: event.text
+			};
+			break;
+		case "thinking_end": {
+			if (reasoning === void 0) {
+				// DSH-Android (patch 23): an encrypted reasoning item whose summary is empty is still kept
+				// as an empty reasoning block, so its payload reaches the replay metadata and the next
+				// request can replay it; upstream dropped it here.
+				const carriesEncrypted = typeof event.encrypted === "string" && event.encrypted.length > 0;
+				if (event.text.length === 0 && event.redacted === void 0 && !carriesEncrypted) break;
+				reasoning = openBlock();
+				reasoning.parts.push(event.text);
+				yield {
+					type: "block-start",
+					index: reasoning.index,
+					blockType: "reasoning"
+				};
+			}
+			sawOutput = true;
+			const thinking = reasoning.parts.join("");
+			yield {
+				type: "block-end",
+				index: reasoning.index,
+				block: {
+					type: "reasoning",
+					text: thinking.length === 0 ? event.text : thinking
+				}
+			};
+			entries[reasoning.index] = {
+				kind: "reasoning",
+				thinking: thinkingOf(event)
+			};
+			reasoning = void 0;
+			break;
+		}
+		case "tool_call_delta": {
+			sawOutput = true;
+			let call = tools.get(event.id);
+			if (call === void 0) {
+				call = {
+					index: nextIndex,
+					id: event.id,
+					name: event.name ?? "",
+					argumentParts: []
+				};
+				nextIndex += 1;
+				entries.push(null);
+				tools.set(event.id, call);
+				yield {
+					type: "block-start",
+					index: call.index,
+					blockType: "tool-call"
+				};
+			}
+			if (event.name !== void 0 && event.name.length > 0) call.name = event.name;
+			call.argumentParts.push(event.argumentsDelta);
+			yield {
+				type: "tool-call-delta",
+				index: call.index,
+				id: ToolCallId(event.id),
+				...call.name.length === 0 ? {} : { name: call.name },
+				argumentsDelta: event.argumentsDelta
+			};
+			break;
+		}
+		case "tool_call": {
+			sawOutput = true;
+			let call = tools.get(event.id);
+			if (call === void 0) {
+				call = {
+					index: nextIndex,
+					id: event.id,
+					name: event.name,
+					argumentParts: []
+				};
+				nextIndex += 1;
+				entries.push(null);
+				tools.set(event.id, call);
+				yield {
+					type: "block-start",
+					index: call.index,
+					blockType: "tool-call"
+				};
+			}
+			tools.delete(event.id);
+			yield {
+				type: "block-end",
+				index: call.index,
+				block: {
+					type: "tool-call",
+					id: ToolCallId(event.id),
+					name: event.name.length === 0 ? call.name : event.name,
+					arguments: JSON.stringify(event.input)
+				}
+			};
+			// DSH-Android (patch 23): `@snnh/llm-api` reports a Responses function_call's server item id
+			// (`fc_...`) as `itemId`; keep it so the call replays with its id beside the reasoning item.
+			const providerId = event.providerId ?? event.itemId;
+			const extraContent = event.extraContent !== null && typeof event.extraContent === "object" ? event.extraContent : void 0;
+			if (event.signature !== void 0 && event.signature.length > 0 || providerId !== void 0 && providerId.length > 0 || extraContent !== void 0) entries[call.index] = {
+				kind: "tool-call",
+				...event.signature === void 0 || event.signature.length === 0 ? {} : { signature: event.signature },
+				...providerId === void 0 || providerId.length === 0 ? {} : { providerId },
+				...extraContent === void 0 ? {} : { extraContent }
+			};
+			break;
+		}
+		case "usage":
+			usage = tokenUsageOf(event, context.interfaceType !== "anthropic-messages");
+			break;
+		case "done":
+			stopReason = event.stopReason;
+			break;
+		case "error": throw failureOf(event.error, context.provider, context.baseURL);
+	}
+	if (text !== void 0) {
+		yield {
+			type: "block-end",
+			index: text.index,
+			block: {
+				type: "text",
+				text: text.parts.join("")
+			}
+		};
+		text = void 0;
+	}
+	if (reasoning !== void 0) {
+		yield {
+			type: "block-end",
+			index: reasoning.index,
+			block: {
+				type: "reasoning",
+				text: reasoning.parts.join("")
+			}
+		};
+		reasoning = void 0;
+	}
+	for (const call of [...tools.values()].sort((left, right) => left.index - right.index)) {
+		const argumentsText = call.argumentParts.join("");
+		yield {
+			type: "block-end",
+			index: call.index,
+			block: {
+				type: "tool-call",
+				id: ToolCallId(call.id),
+				name: call.name,
+				arguments: argumentsText.trim().length === 0 ? "{}" : argumentsText
+			}
+		};
+	}
+	tools.clear();
+	if (stopReason !== void 0) finish = finishReasonOf(stopReason);
+	if (finish === void 0) throw new LlmError("llm-service-lite: the provider stream ended before a terminal event", "TRANSPORT");
+	if (!sawOutput) throw new LlmError(`llm-service-lite: provider "${context.provider}" returned a response with no content`, "EMPTY_RESPONSE");
+	// DSH-Android (patch 16): cache counters are always present now, so test their values (not their
+	// presence) to keep a zero-only usage report from becoming a usage chunk.
+	if (usage !== void 0 && (usage.inputTokens > 0 || usage.outputTokens > 0 || usage.cacheReadTokens > 0 || usage.cacheWriteTokens > 0)) yield {
 		type: "usage",
 		usage
 	};
 	yield {
 		type: "finish",
 		reason: finish,
-		replayState: {
-			response: {
-				kind: REPLAY_KIND,
-				version: 1,
-				stopReason,
-				...responseId === void 0 ? {} : { responseId }
-			},
-			blocks: replay
-		}
+		replayState: replayEnvelope(entries, context.baseURL)
 	};
 }
-//#endregion
-//#region lib/types/image-output.js
-/**
-* Images an endpoint returns, carried back into the session.
-*
-* A model that generates or edits pictures answers with image content, and
-* every wire spells it differently: the chat-completions protocol returns
-* image parts beside the text, and the Responses protocol returns an
-* image-generation item whose result is the encoded picture. A wire translator
-* therefore emits {@link GeneratedImageChunk} — bytes and their declared media
-* type, not yet durable — and the adapter commits them through the attachment
-* provider and republishes them as the harness's own `block-end` image block,
-* so the session stores a reference rather than base64 in the durable log.
-*
-* @module dsh-llm-service-lite/image-output
-*/
-/** Image media types this adapter carries from an endpoint back into a session. */
-const OUTPUT_MEDIA_TYPES = [
-	"image/png",
-	"image/jpeg",
-	"image/webp",
-	"image/gif"
-];
-/** Whether one chunk is an image this adapter still has to commit. */
-function isGeneratedImage(chunk) {
-	return chunk.type === "generated-image";
-}
-/**
-* Decode one image an endpoint returned inline.
-*
-* Only an inline `data:` URL is carried: the adapter never fetches a URL an
-* endpoint names, because that fetch would leave the request path and the
-* session would store a reference to content the deployment never received.
-*
-* @param url - the `url` of an image part the endpoint returned.
-* @param at - brief description of where the image came from, for the diagnostic.
-* @returns the decoded bytes and the media type they were declared as.
-* @throws LlmError `UNSUPPORTED_CONTENT` when the URL is not an inline image this adapter carries.
-*/
-function decodeGeneratedImage(url, at) {
-	const match = /^data:([^;,]+);base64,([\s\S]*)$/u.exec(url);
-	const mediaType = match?.[1];
-	if (match === null || mediaType === void 0) throw new LlmError(`llm-service-lite: ${at} returned an image as a URL this adapter does not fetch; only an inline data: URL is carried`, "UNSUPPORTED_CONTENT");
-	if (!OUTPUT_MEDIA_TYPES.includes(mediaType)) throw new LlmError(`llm-service-lite: ${at} returned an image of type "${mediaType}", which this adapter does not carry; it carries ${OUTPUT_MEDIA_TYPES.join(", ")}`, "UNSUPPORTED_CONTENT");
-	return encodedImage(match[2] ?? "", at);
-}
-/**
-* Read encoded bytes as one durable image.
-*
-* The bytes decide: an endpoint's own declaration is a hint, and the
-* attachment provider validates the stored payload against the type it is
-* saved as.
-*
-* @param base64 - encoded image payload, without its data-URL prefix.
-* @param at - brief description of where the image came from, for the diagnostic.
-* @returns the decoded bytes and the media type the bytes themselves state.
-* @throws LlmError `UNSUPPORTED_CONTENT` when the payload is not an image this adapter carries.
-*/
-function encodedImage(base64, at) {
-	const data = new Uint8Array(Buffer.from(base64, "base64"));
-	const sniffed = sniffImageMediaType(data);
-	if (sniffed === void 0) throw new LlmError(`llm-service-lite: ${at} returned image bytes that are not ${OUTPUT_MEDIA_TYPES.join(", ")}; this adapter carries those four raster types`, "UNSUPPORTED_CONTENT");
-	return {
-		mediaType: sniffed,
-		data
-	};
-}
-/**
-* The raster type a byte payload states through its magic bytes.
-* @param data - encoded image bytes.
-* @returns the media type, or undefined when the bytes name none of them.
-*/
-function sniffImageMediaType(data) {
-	const ascii = (offset, text) => {
-		for (let index = 0; index < text.length; index += 1) if (data[offset + index] !== text.charCodeAt(index)) return false;
-		return true;
-	};
-	if (data[0] === 137 && ascii(1, "PNG")) return "image/png";
-	if (data[0] === 255 && data[1] === 216 && data[2] === 255) return "image/jpeg";
-	if (ascii(0, "GIF8")) return "image/gif";
-	if (ascii(0, "RIFF") && ascii(8, "WEBP")) return "image/webp";
-}
-/**
-* The durable image block one committed attachment becomes.
-* @param attachment - the reference the attachment provider returned.
-* @returns the block the harness session stores.
-*/
-function generatedImageBlock(attachment) {
-	return {
-		type: "image",
-		attachment
-	};
-}
-//#endregion
-//#region lib/types/chat-completions.js
-/**
-* The `openai-chat-completions` wire: request assembly and stream translation.
-*
-* The request body follows OWC's field order and its two deliberate silences:
-* `max_tokens` is sent only when a request configured one, and the thinking
-* switch is sent only for a model whose catalog declares how this endpoint
-* spells it. Everything else about the endpoint — its extra body fields, its
-* usage report, its reasoning dialect — is a profile declaration, so a gateway
-* reaches the same path as a first-party endpoint with no code change.
-*
-* The translator reconstructs the harness's block stream from the provider's
-* delta stream, which means it owns three things the provider does not: block
-* identity and ordering, tool-call assembly across fragments, and the
-* distinction between a stream that ended and one that was cut off.
-*
-* @module dsh-llm-service-lite/chat-completions
-*/
-/** The image URLs one choice states, from the delta or a whole message. */
-function imageUrls(choice) {
-	const urls = [];
-	for (const container of [choice.delta, choice.message]) {
-		if (!Array.isArray(container?.images)) continue;
-		for (const part of container.images) {
-			const url = part?.image_url?.url;
-			if (typeof url === "string") urls.push(url);
-		}
-	}
-	return urls;
-}
-/** Concatenated text of the blocks a message role contributes as text. */
-function textOf$1(message) {
-	return message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("");
-}
-/**
-* The thinking switch OWC's catalog declares for this endpoint, if it has one.
-* A model that declares no style sends only its effort level, which is what
-* lets an OpenAI-compatible gateway with an unusual dialect take the same code
-* path as a first-party endpoint.
-*/
-function thinkingSwitch(model, thinking) {
-	if (model.thinkingStyle === void 0 || model.thinkingStyle === "effort_only" || thinking === void 0) return {};
-	if (model.thinkingStyle === "enable_thinking") return { enable_thinking: thinking };
-	return { thinking: { type: thinking ? "enabled" : "disabled" } };
-}
-/**
-* Replay rules for tool calls, mirroring OWC's pairing repair.
-*
-* A chat-completions endpoint rejects a request whose `tool_calls` have no
-* matching tool message, and rejects a tool message whose call it never saw.
-* A durable history after an interrupted turn can contain both shapes, so the
-* translation pairs what it can, drops orphan results, and answers a call
-* whose result never landed with a placeholder.
-*/
-function toolPairings(messages) {
-	const results = /* @__PURE__ */ new Map();
-	for (const message of messages) {
-		if (message.role !== "tool") continue;
-		results.set(String(message.toolCallId), {
-			text: textOf$1(message),
-			isError: message.isError === true,
-			media: message.content.flatMap((block) => block.type === "image" ? [block] : [])
-		});
-	}
-	return { results };
-}
-/** The text envelope one synthetic media turn leads with, matching this plugin's other wires. */
-const TOOL_MEDIA_NOTE = "Attached media from tool result:";
-/**
-* The one user turn that carries the media a batch of tool results produced.
-* This protocol's tool message holds text only, so the pictures follow the
-* batch; without this the model is told it read an image it never receives.
-* @param media - image occurrences the batch's results carried, in call order.
-* @param versions - prepared request image versions, keyed by durable attachment id.
-* @returns the user message, or undefined when the batch carried no media.
-* @throws LlmError `INVALID_CONFIG` when a retained occurrence has no prepared version.
-*/
-function toolMediaMessage(media, versions) {
-	if (media.length === 0) return void 0;
-	const parts = [{
-		type: "text",
-		text: TOOL_MEDIA_NOTE
-	}];
-	for (const block of media) {
-		if (block.offloaded === true) {
-			parts.push({
-				type: "text",
-				text: offloadedImageText$1(block)
-			});
-			continue;
-		}
-		const version = versions.get(block.attachment.attachmentId);
-		if (version === void 0) throw new LlmError("llm-service-lite: a retained image occurrence reached the wire without a prepared request version", "INVALID_CONFIG");
-		parts.push({
-			type: "image_url",
-			image_url: { url: imageDataUrl(version) }
-		});
-	}
-	return {
-		role: "user",
-		content: parts
-	};
-}
-/**
-* Translate the durable history into chat-completions messages.
-*
-* @param options - the assembled request.
-* @param model - the route's declared facts for this model.
-* @param versions - prepared request images, keyed by durable attachment id.
-* @returns protocol messages in conversation order.
-*/
-function toWireMessages(options, model, versions) {
-	const messages = options.messages;
-	const { results } = toolPairings(messages);
-	const emittedCalls = /* @__PURE__ */ new Set();
-	const out = [];
-	if (options.system !== void 0 && options.system.length > 0) out.push({
-		role: "system",
-		content: options.system
-	});
-	for (const message of messages) switch (message.role) {
-		case "system":
-		case "developer": {
-			const text = textOf$1(message);
-			if (text.length > 0) out.push({
-				role: "system",
-				content: text
-			});
-			break;
-		}
-		case "user": {
-			const parts = message.content.flatMap((block) => {
-				if (block.type === "text") return block.text.length > 0 ? [{
-					type: "text",
-					text: block.text
-				}] : [];
-				if (block.type !== "image") return [];
-				if (block.offloaded === true) return [{
-					type: "text",
-					text: offloadedImageText$1(block)
-				}];
-				const version = versions.get(block.attachment.attachmentId);
-				if (version === void 0) throw new LlmError("llm-service-lite: a retained image occurrence reached the wire without a prepared request version", "INVALID_CONFIG");
-				return [{
-					type: "image_url",
-					image_url: { url: imageDataUrl(version) }
-				}];
-			});
-			if (parts.length === 0) break;
-			const text = parts.map((part) => part.type === "text" ? part.text : "").join("");
-			out.push({
-				role: "user",
-				content: parts.every((part) => part.type === "text") ? text : parts
-			});
-			break;
-		}
-		case "assistant": {
-			const declared = /* @__PURE__ */ new Set();
-			const calls = message.content.flatMap((block) => {
-				if (block.type !== "tool-call") return [];
-				const id = String(block.id);
-				if (emittedCalls.has(id) || declared.has(id)) return [];
-				declared.add(id);
-				return [block];
-			});
-			const replay = replaysReasoning(model) && message.source.provider === options.provider;
-			const reasoning = message.content.flatMap((block) => block.type === "reasoning" ? [block.text] : []).join("\n");
-			const text = textOf$1(message);
-			if (text.length === 0 && calls.length === 0 && !(replay && reasoning.length > 0)) break;
-			const wire = {
-				role: "assistant",
-				content: text.length > 0 ? text : calls.length > 0 ? null : "",
-				...calls.length === 0 ? {} : { tool_calls: calls.map((block) => ({
-					id: String(block.id),
-					type: "function",
-					function: {
-						name: block.name,
-						arguments: block.arguments
-					}
-				})) },
-				...replay && reasoning.length > 0 ? { reasoning_content: reasoning } : {}
-			};
-			out.push(wire);
-			const media = [];
-			for (const call of calls) {
-				emittedCalls.add(String(call.id));
-				const result = results.get(String(call.id));
-				out.push({
-					role: "tool",
-					tool_call_id: String(call.id),
-					content: result?.text ?? "Tool result missing: this call did not complete."
-				});
-				media.push(...result?.media ?? []);
-			}
-			const attached = toolMediaMessage(media, versions);
-			if (attached !== void 0) out.push(attached);
-			break;
-		}
-	}
-	return out;
-}
-/**
-* Assemble the HTTP request for one chat-completions call.
-*
-* @param profile - resolved route.
-* @param model - the route's declared facts for this model.
-* @param options - the assembled request.
-* @param apiKey - resolved credential, when the route authenticates.
-* @param versions - prepared request images, keyed by durable attachment id.
-* @returns endpoint, headers, and serialized body.
-*/
-function chatRequest(profile, model, options, apiKey, versions = /* @__PURE__ */ new Map()) {
-	const level = reasoningLevelOf(model, reasoningLevelFor(model, options.reasoningEffort));
-	const messages = toWireMessages(options, model, versions);
-	const temperature = options.temperature ?? model.defaults.temperature;
-	const body = {
-		...profile.extraBody,
-		model: options.model,
-		stream: true,
-		...profile.includeUsage ? { stream_options: { include_usage: true } } : {},
-		...options.maxTokens === void 0 ? {} : { max_tokens: options.maxTokens },
-		...temperature === void 0 ? {} : { temperature },
-		...model.defaults.topP === void 0 ? {} : { top_p: model.defaults.topP },
-		...model.defaults.topK === void 0 ? {} : { top_k: model.defaults.topK },
-		...level.effort === void 0 ? {} : { reasoning_effort: level.effort },
-		...thinkingSwitch(model, level.thinking),
-		messages
-	};
-	if (model.tools && options.tools !== void 0 && options.tools.length > 0) body.tools = options.tools.map((tool) => ({
-		type: "function",
-		function: {
-			name: tool.name,
-			description: tool.description,
-			parameters: tool.parameters
-		}
-	}));
-	if (options.stop !== void 0 && options.stop.length > 0) body.stop = [...options.stop];
-	return {
-		url: `${profile.baseURL.replace(/\/+$/u, "")}/chat/completions`,
-		headers: {
-			...attributionHeaders(),
-			"content-type": "application/json",
-			accept: "text/event-stream",
-			...profile.headers,
-			...apiKey === void 0 || apiKey.length === 0 ? {} : { authorization: `Bearer ${apiKey}` }
-		},
-		body: JSON.stringify(body)
-	};
-}
-/**
-* Map the provider's finish reason onto the harness vocabulary.
-*
-* A stream that closed without a terminal reason is only a clean stop when it
-* both delivered its sentinel and produced output; otherwise it was cut off
-* mid-turn, which the caller must treat as a transport failure rather than as
-* a completed message.
-*/
-function finishReasonOf$1(reason, sawDone, sawOutput, hasToolCalls) {
-	if (reason === "tool_calls" || reason === "function_call") return { kind: "tool-calls" };
-	if (reason === "length") return { kind: "max-tokens" };
-	if (reason === "content_filter") return { kind: "stop" };
-	if (reason === "stop") return { kind: "stop" };
-	if (sawDone && sawOutput) return hasToolCalls ? { kind: "tool-calls" } : { kind: "stop" };
-}
-/** Validated token accounting from one provider usage report. */
-function usageOf$1(chunk) {
-	const usage = chunk.usage;
-	if (usage === void 0 || typeof usage.prompt_tokens !== "number" || typeof usage.completion_tokens !== "number") return;
-	const prompt = usage.prompt_tokens;
-	const completion = usage.completion_tokens;
-	if (!Number.isSafeInteger(prompt) || prompt < 0 || !Number.isSafeInteger(completion) || completion < 0) throw new LlmError("llm-service-lite: provider returned invalid token usage", "MALFORMED_RESPONSE");
-	const cached = usage.prompt_tokens_details?.cached_tokens ?? 0;
-	if (!Number.isSafeInteger(cached) || cached < 0 || cached > prompt) throw new LlmError("llm-service-lite: provider returned invalid cached token usage", "MALFORMED_RESPONSE");
-	return {
-		inputTokens: prompt - cached,
-		outputTokens: completion,
-		totalTokens: prompt + completion,
-		cacheReadTokens: cached,
-		cacheWriteTokens: 0
-	};
-}
-/**
-* Translate one chat-completions event stream into harness chunks.
-*
-* @param events - decoded JSON events in arrival order.
-* @param sawDone - reports whether the stream delivered its sentinel.
-* @returns the chunk stream, ending with exactly one terminal `finish`.
-* @throws LlmError when the stream carries an in-band provider error, or when it was cut off.
-*/
-async function* translateChatStream(events, sawDone) {
-	const open = /* @__PURE__ */ new Map();
-	const tools = /* @__PURE__ */ new Map();
-	let nextIndex = 0;
-	let stopReason;
-	let sawOutput = false;
-	let pendingUsage;
-	const startBlock = (kind) => {
-		const block = {
-			index: nextIndex,
-			text: ""
-		};
-		nextIndex += 1;
-		open.set(kind, block);
-		return block;
-	};
-	const closeBlock = (kind) => {
-		const block = open.get(kind);
-		if (block === void 0) return void 0;
-		open.delete(kind);
-		const content = kind === "text" ? {
-			type: "text",
-			text: block.text
-		} : {
-			type: "reasoning",
-			text: block.text
-		};
-		return {
-			type: "block-end",
-			index: block.index,
-			block: content
-		};
-	};
-	/** Chunks that end whichever block is open before a different kind begins. */
-	const endOpenBlocks = () => {
-		const closing = [];
-		for (const kind of ["text", "reasoning"]) {
-			const end = closeBlock(kind);
-			if (end !== void 0) closing.push(end);
-		}
-		return closing;
-	};
-	for await (const raw of events) {
-		if (raw.error !== void 0) throw classifyFailure(raw, void 0);
-		const chunk = raw;
-		const usage = usageOf$1(chunk);
-		if (usage !== void 0) pendingUsage = usage;
-		for (const choice of chunk.choices ?? []) {
-			if (typeof choice.finish_reason === "string") stopReason = choice.finish_reason;
-			for (const url of imageUrls(choice)) {
-				for (const end of endOpenBlocks()) yield end;
-				const index = nextIndex;
-				nextIndex += 1;
-				const image = decodeGeneratedImage(url, "the chat-completions endpoint");
-				sawOutput = true;
-				yield {
-					type: "block-start",
-					index,
-					blockType: "image"
-				};
-				yield {
-					type: "generated-image",
-					index,
-					...image
-				};
-			}
-			const delta = choice.delta;
-			if (delta === void 0) continue;
-			if (typeof delta.content === "string" && delta.content.length > 0) {
-				sawOutput = true;
-				if (!open.has("text")) for (const end of endOpenBlocks()) yield end;
-				const block = open.get("text") ?? startBlock("text");
-				if (block.text.length === 0) yield {
-					type: "block-start",
-					index: block.index,
-					blockType: "text"
-				};
-				block.text += delta.content;
-				yield {
-					type: "text-delta",
-					index: block.index,
-					text: delta.content
-				};
-			}
-			if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
-				sawOutput = true;
-				if (!open.has("reasoning")) for (const end of endOpenBlocks()) yield end;
-				const block = open.get("reasoning") ?? startBlock("reasoning");
-				if (block.text.length === 0) yield {
-					type: "block-start",
-					index: block.index,
-					blockType: "reasoning"
-				};
-				block.text += delta.reasoning_content;
-				yield {
-					type: "reasoning-delta",
-					index: block.index,
-					text: delta.reasoning_content
-				};
-			}
-			for (const call of delta.tool_calls ?? []) {
-				const key = typeof call.index === "number" ? call.index : tools.size;
-				const current = tools.get(key) ?? {
-					id: "",
-					name: "",
-					arguments: "",
-					index: -1
-				};
-				if (typeof call.id === "string" && call.id.length > 0) current.id = call.id;
-				if (typeof call.function?.name === "string") current.name += call.function.name;
-				const fragment = typeof call.function?.arguments === "string" ? call.function.arguments : "";
-				current.arguments += fragment;
-				tools.set(key, current);
-				if (current.id.length === 0) continue;
-				sawOutput = true;
-				if (current.index < 0) {
-					current.index = nextIndex;
-					nextIndex += 1;
-					for (const end of endOpenBlocks()) yield end;
-					yield {
-						type: "block-start",
-						index: current.index,
-						blockType: "tool-call"
-					};
-					yield {
-						type: "tool-call-delta",
-						index: current.index,
-						id: ToolCallId(current.id),
-						...current.name.length === 0 ? {} : { name: current.name },
-						argumentsDelta: current.arguments
-					};
-					continue;
-				}
-				yield {
-					type: "tool-call-delta",
-					index: current.index,
-					id: ToolCallId(current.id),
-					argumentsDelta: fragment
-				};
-			}
-		}
-	}
-	const textEnd = closeBlock("text");
-	if (textEnd !== void 0) yield textEnd;
-	const reasoningEnd = closeBlock("reasoning");
-	if (reasoningEnd !== void 0) yield reasoningEnd;
-	const calls = [...tools.values()].filter((call) => call.index >= 0).sort((left, right) => left.index - right.index);
-	for (const call of calls) yield {
-		type: "block-end",
-		index: call.index,
-		block: {
-			type: "tool-call",
-			id: ToolCallId(call.id),
-			name: call.name,
-			arguments: call.arguments
-		}
-	};
-	const hasToolCalls = calls.length > 0;
-	const finish = finishReasonOf$1(stopReason, sawDone(), sawOutput, hasToolCalls);
-	if (!sawOutput) {
-		if (!sawDone() && stopReason === void 0) throw new LlmError("llm-service-lite: chat-completions stream ended before a terminal event", "TRANSPORT");
-		throw new LlmError("llm-service-lite: chat-completions response carried no content", "EMPTY_RESPONSE");
-	}
-	if (finish === void 0) throw new LlmError("llm-service-lite: chat-completions stream ended before a terminal event", "TRANSPORT");
-	if (pendingUsage !== void 0) yield {
-		type: "usage",
-		usage: pendingUsage
-	};
-	yield {
-		type: "finish",
-		reason: finish
-	};
-}
-//#endregion
-//#region lib/types/openai-responses.js
-/**
-* The `openai-responses` wire: request assembly and the input mapping every
-* durable history needs before it crosses this protocol.
-*
-* The Responses API does not take a conversation of roles but a flat list of
-* *items*: an assistant turn is a `message` item, a call is a `function_call`
-* item, its result is a `function_call_output` item carrying the same
-* `call_id`, and reasoning is its own item that must precede the message it
-* belongs to. That vocabulary has its own pairing rules and its own failure
-* modes — a call whose output is missing, a duplicated call, or an output no
-* call ever declared — and a durable session can hold all of them after an
-* interrupted turn. The mapping therefore repairs the input the way this
-* plugin's other transports repair theirs, with one difference the protocol
-* forces: a call nothing answered is *dropped* rather than answered with a
-* placeholder, because this API validates that every `function_call` has an
-* output and strict gateways reject a fabricated one. Parallel calls are
-* grouped — every `function_call` of a turn, then every output — because the
-* API folds consecutive items into the assistant turn they belong to, and
-* interleaving pairs would split one turn into several.
-*
-* Reasoning replay follows the model's declaration: `reasoningContent` replays
-* the thinking text as `reasoning_text` parts, and `responsesEncryptedReplay`
-* replays the provider's own reasoning item verbatim — id and encrypted
-* payload included, which is what lets a stateless request resume a turn whose
-* reasoning the provider refuses to accept as plain text.
-*
-* @module dsh-llm-service-lite/openai-responses
-*/
-/** This API rejects an output cap below this value. */
-const MIN_OUTPUT_TOKENS = 16;
-/** Replay-metadata kinds this transport writes and reads. */
-const RESPONSES_REPLAY_KIND = "llm-service-lite-responses";
-/** Joined text of the blocks a message contributes as text. */
-function textOf(message) {
-	return message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("");
-}
-/**
-* The replay metadata of one assistant message, when this route may use it.
-*
-* Every mismatch degrades the message to provider-neutral input instead of
-* failing the request: another adapter's metadata means nothing here, another
-* version cannot be read, and an envelope that no longer aligns with the
-* content cannot be trusted. A degraded turn still carries its text and its
-* calls; it loses the reasoning the provider would have accepted back.
-*
-* @param message - durable assistant message with optional adapter-private replay metadata.
-* @param provider - route this request is addressed to.
-* @param model - exact model this request is addressed to.
-* @returns one entry per durable content block, or undefined when none applies.
-*/
-function replayBlocksOf(message, provider, model) {
-	const source = message.source;
-	if (source.provider !== provider || source.model !== model) return void 0;
-	const envelope = source.replayState;
-	if (typeof envelope !== "object" || envelope === null || Array.isArray(envelope)) return void 0;
-	const record = envelope;
-	const response = record["response"];
-	if (typeof response !== "object" || response === null || Array.isArray(response)) return void 0;
-	const facts = response;
-	if (facts["kind"] !== "llm-service-lite-responses" || facts["version"] !== 1) return void 0;
-	const blocks = record["blocks"];
-	if (!Array.isArray(blocks) || blocks.length !== message.content.length) return void 0;
-	const entries = blocks;
-	for (const [position, block] of message.content.entries()) {
-		const entry = entries[position];
-		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return void 0;
-		const replay = entry;
-		if (replay["type"] !== block.type) return void 0;
-		for (const field of ["itemId", "item"]) {
-			const value = replay[field];
-			if (value !== void 0 && typeof value !== "string") return void 0;
-		}
-	}
-	return entries;
-}
-/**
-* Read the calls and the results of one history.
-* @param messages - complete request inputs.
-* @returns the first result per call id, and every declared call id.
-*/
-function scanPairings(messages) {
-	const outputs = /* @__PURE__ */ new Map();
-	const calls = /* @__PURE__ */ new Set();
-	for (const message of messages) {
-		if (message.role === "tool") {
-			const id = String(message.toolCallId);
-			if (outputs.has(id)) continue;
-			outputs.set(id, {
-				text: textOf(message),
-				media: message.content.flatMap((block) => block.type === "image" ? [block] : [])
-			});
-			continue;
-		}
-		if (message.role !== "assistant") continue;
-		for (const block of message.content) if (block.type === "tool-call") calls.add(String(block.id));
-	}
-	return {
-		outputs,
-		calls
-	};
-}
-/**
-* One image occurrence as an input part: its bytes, or the placeholder text an
-* offloaded occurrence left in its place.
-* @param block - durable image occurrence.
-* @param versions - prepared request versions, keyed by durable attachment id.
-* @returns the protocol part.
-* @throws LlmError `INVALID_CONFIG` when a retained occurrence has no prepared version.
-*/
-function imagePart(block, versions) {
-	if (block.offloaded === true) return {
-		type: "input_text",
-		text: offloadedImageText$1(block)
-	};
-	const version = versions.get(block.attachment.attachmentId);
-	if (version === void 0) throw new LlmError("llm-service-lite: a retained image occurrence reached the wire without a prepared request version", "INVALID_CONFIG");
-	const data = Buffer.from(version.data).toString("base64");
-	return {
-		type: "input_image",
-		detail: "auto",
-		image_url: `data:${version.mediaType};base64,${data}`
-	};
-}
-/** One user turn's parts, with every image resolved and unknown blocks skipped. */
-function userParts(content, versions) {
-	const parts = [];
-	for (const block of content) {
-		if (block.type === "text") {
-			if (block.text.length > 0) parts.push({
-				type: "input_text",
-				text: block.text
-			});
-			continue;
-		}
-		if (block.type === "image") parts.push(imagePart(block, versions));
-	}
-	return parts;
-}
-/**
-* The item that answers one batch: a synthesized user turn carrying the media
-* the batch's results produced. Tool results cannot hold images here, and this
-* API pairs calls with their outputs by id, so the media follows the outputs
-* as one user item.
-*/
-function mediaItem(media, versions) {
-	if (media.length === 0) return void 0;
-	return {
-		type: "message",
-		role: "user",
-		content: [{
-			type: "input_text",
-			text: "Attached media from tool result:"
-		}, ...media.map((block) => imagePart(block, versions))]
-	};
-}
-/** One reasoning item replayed as plain text, in the shape a thinking-mode endpoint expects. */
-function reasoningTextItem(text) {
-	return {
-		type: "reasoning",
-		content: [{
-			type: "reasoning_text",
-			text
-		}]
-	};
-}
-/**
-* The provider's own reasoning item, when this route may replay it verbatim.
-* Only a model that declares encrypted replay may send it back, and only an
-* item this transport wrote is trusted: the payload is opaque, so any
-* malformation degrades the one block rather than failing the request.
-* @param entry - the block's replay metadata.
-* @returns the item, or undefined when it cannot be replayed.
-*/
-function encryptedReasoningItem(entry) {
-	if (entry === void 0 || entry.type !== "reasoning" || entry.item === void 0) return void 0;
-	try {
-		const parsed = JSON.parse(entry.item);
-		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) && parsed["type"] === "reasoning") return parsed;
-	} catch (_malformedReplayItem) {}
-}
-/** The reasoning pre-items one assistant turn contributes, in block order. */
-function reasoningItems(message, replayed, plainText, encrypted, sameSource) {
-	const items = [];
-	for (const [position, block] of message.content.entries()) {
-		if (block.type !== "reasoning") continue;
-		const entry = replayed?.[position];
-		if (encrypted) {
-			const verbatim = encryptedReasoningItem(entry);
-			if (verbatim !== void 0) {
-				items.push(verbatim);
-				continue;
-			}
-		}
-		if (plainText && sameSource && block.text.length > 0) items.push(reasoningTextItem(block.text));
-	}
-	return items;
-}
-/**
-* Translate the durable history into Responses input items.
-*
-* @param options - the assembled request.
-* @param provider - route this request is addressed to, for replay matching.
-* @param model - the route's declared facts for this model.
-* @param versions - prepared request images, keyed by durable attachment id.
-* @returns protocol input items in conversation order.
-*/
-function toResponsesInput(options, provider, model, versions) {
-	const messages = options.messages;
-	const { outputs } = scanPairings(messages);
-	const declared = /* @__PURE__ */ new Set();
-	const out = [];
-	const leading = usesLeadingSystem(options);
-	for (const [index, message] of messages.entries()) {
-		if (leading && index === 0) continue;
-		if (message.role === "user") {
-			const content = userParts(message.content, versions);
-			if (content.length > 0) out.push({
-				type: "message",
-				role: "user",
-				content
-			});
-			continue;
-		}
-		if (message.role === "system" || message.role === "developer") {
-			const text = textOf(message);
-			if (text.length > 0) out.push({
-				type: "message",
-				role: "user",
-				content: [{
-					type: "input_text",
-					text
-				}]
-			});
-			continue;
-		}
-		if (message.role === "tool") continue;
-		const replayed = replayBlocksOf(message, provider, model.id);
-		const sameSource = message.source.provider === provider && message.source.model === model.id;
-		out.push(...reasoningItems(message, replayed, model.reasoningContent, model.encryptedReplay, sameSource));
-		const text = textOf(message);
-		if (text.length > 0) {
-			const itemId = replayed?.find((entry) => entry.type === "text")?.itemId;
-			out.push({
-				type: "message",
-				role: "assistant",
-				content: [{
-					type: "output_text",
-					text,
-					annotations: []
-				}],
-				...itemId === void 0 ? {} : { id: itemId }
-			});
-		}
-		const calls = [];
-		for (const [position, block] of message.content.entries()) {
-			if (block.type !== "tool-call") continue;
-			const id = String(block.id);
-			const output = outputs.get(id);
-			if (output === void 0 || declared.has(id)) continue;
-			declared.add(id);
-			const itemId = replayed?.[position]?.type === "tool-call" ? replayed[position].itemId : void 0;
-			calls.push({
-				call: {
-					type: "function_call",
-					call_id: id,
-					name: block.name,
-					arguments: block.arguments,
-					...itemId === void 0 ? {} : { id: itemId }
-				},
-				output
-			});
-		}
-		out.push(...calls.map((entry) => entry.call));
-		const media = [];
-		for (const entry of calls) {
-			out.push({
-				type: "function_call_output",
-				call_id: entry.call.call_id,
-				output: entry.output.text
-			});
-			media.push(...entry.output.media);
-		}
-		const attached = mediaItem(media, versions);
-		if (attached !== void 0) out.push(attached);
-	}
-	return out;
-}
-/**
-* Whether the leading system message supplies the instructions — which is also
-* what removes it from the input, because this protocol reads instructions in a
-* top-level field rather than as an item.
-* @param options - the assembled request.
-* @returns whether the first history message is that system message.
-*/
-function usesLeadingSystem(options) {
-	if (options.system !== void 0 && options.system.length > 0) return false;
-	return options.messages[0]?.role === "system";
-}
-/** The instructions field: the request's own prompt, else the leading system message. */
-function instructionsOf(options) {
-	const [first] = options.messages;
-	const text = usesLeadingSystem(options) && first !== void 0 ? textOf(first) : options.system;
-	return text === void 0 || text.length === 0 ? void 0 : text;
-}
-/**
-* The reasoning fields this request declares, and whether the encrypted-replay
-* include belongs with them.
-*
-* This protocol spells reasoning as an effort and a summary request; it has no
-* switch for turning thinking on, so a mode-only selection sends nothing and
-* the endpoint's own default applies. Disabling thinking is expressible for a
-* model whose profile declares a switch this protocol can spell.
-* @param model - the route's declared facts for this model.
-* @param level - the wire meaning of the selected level.
-* @returns fields to merge into the body, and whether the request asks for encrypted reasoning.
-*/
-function reasoningFields(model, level) {
-	if (level.thinking === false) return {
-		...model.thinkingStyle === "thinking" || model.thinkingStyle === "fixed" ? { reasoning: { effort: "none" } } : {},
-		includeEncrypted: false
-	};
-	if (level.effort === void 0) return { includeEncrypted: false };
-	return {
-		reasoning: {
-			effort: level.effort,
-			summary: "auto"
-		},
-		includeEncrypted: model.encryptedReplay
-	};
-}
-/**
-* Assemble the HTTP request for one Responses call.
-*
-* @param profile - resolved route.
-* @param model - the route's declared facts for this model.
-* @param options - the assembled request.
-* @param apiKey - resolved credential, when the route authenticates.
-* @param versions - prepared request images, keyed by durable attachment id.
-* @returns endpoint, headers, and serialized body.
-*/
-function responsesRequest(profile, model, options, apiKey, versions = /* @__PURE__ */ new Map()) {
-	const level = reasoningLevelOf(model, reasoningLevelFor(model, options.reasoningEffort));
-	const reasoning = reasoningFields(model, level);
-	const maxTokens = options.maxTokens ?? model.defaults.maxTokens ?? model.maxTokens;
-	const tools = options.tools === void 0 || options.tools.length === 0 || !model.tools ? [] : options.tools;
-	const temperature = options.temperature ?? model.defaults.temperature;
-	const topP = model.defaults.topP;
-	const body = {
-		...profile.extraBody,
-		model: options.model,
-		stream: true,
-		...instructionsOf(options) === void 0 ? {} : { instructions: instructionsOf(options) },
-		input: toResponsesInput(options, profile.provider, model, versions),
-		max_output_tokens: Math.max(maxTokens, MIN_OUTPUT_TOKENS),
-		...level.effort === void 0 && temperature !== void 0 ? { temperature } : {},
-		...level.effort === void 0 && topP !== void 0 ? { top_p: topP } : {},
-		...tools.length === 0 ? {} : { tools: tools.map((tool) => ({
-			type: "function",
-			name: tool.name,
-			description: tool.description,
-			parameters: tool.parameters
-		})) },
-		...reasoning.reasoning === void 0 ? {} : { reasoning: reasoning.reasoning },
-		...reasoning.includeEncrypted ? { include: ["reasoning.encrypted_content"] } : {}
-	};
-	return {
-		url: `${profile.baseURL.replace(/\/+$/u, "")}/responses`,
-		headers: {
-			...attributionHeaders(),
-			"content-type": "application/json",
-			accept: "text/event-stream",
-			...profile.headers,
-			...apiKey === void 0 || apiKey.length === 0 ? {} : { authorization: `Bearer ${apiKey}` }
-		},
-		body: JSON.stringify(body)
-	};
-}
-//#endregion
-//#region lib/types/responses-stream.js
-/**
-* Translation of one Responses event stream into the harness's chunk
-* vocabulary.
-*
-* This protocol streams the *items* it is building rather than a sequence of
-* deltas: `response.output_item.added` names an item, `done` closes it with the
-* authoritative copy, and the deltas in between are fragments of it. The
-* translator therefore owns block identity and ordering, tool-call assembly
-* across argument fragments, and the difference between a stream that ended and
-* one that was cut off, exactly as this adapter's other transports do — with
-* one addition this protocol needs: the item that closes a block also carries
-* the identity a later request must hand back (`msg_`/`rs_`/`fc_` id, and the
-* encrypted reasoning payload), so it is written into the adapter-private
-* replay metadata as the block closes.
-*
-* A provider that streams nothing but its terminal event is still served: the
-* authoritative output it carries is written as a block of its own, so a
-* non-streaming endpoint produces the same message as a streaming one.
-*
-* @module dsh-llm-service-lite/responses-stream
-*/
-/** A JSON object field, or an empty one when the provider sent something else. */
-function asRecord(value) {
-	return typeof value === "object" && value !== null && !Array.isArray(value) ? value : {};
-}
-/** A JSON array field, or an empty one when the provider sent something else. */
-function asArray(value) {
-	return Array.isArray(value) ? value : [];
-}
-/** A text field, or nothing when the provider sent something else. */
-function asText(value) {
-	return typeof value === "string" ? value : void 0;
-}
-/** The authoritative text of one assistant message item: `output_text` parts plus a refusal. */
-function messageItemText(item) {
-	return asArray(item["content"]).flatMap((part) => {
-		const record = asRecord(part);
-		const type = record["type"];
-		if (type === "output_text") return [asText(record["text"]) ?? ""];
-		if (type === "refusal") return [asText(record["refusal"]) ?? ""];
-		return [];
-	}).join("");
-}
-/** The authoritative text of one reasoning item: its summary, else its plain-text reasoning. */
-function reasoningItemText(item) {
-	const summary = asArray(item["summary"]).flatMap((part) => [asText(asRecord(part)["text"]) ?? ""]);
-	if (summary.length > 0) return summary.join("\n\n");
-	return asArray(item["content"]).flatMap((part) => {
-		const record = asRecord(part);
-		return record["type"] === "reasoning_text" ? [asText(record["text"]) ?? ""] : [];
-	}).join("\n\n");
-}
-/** One counter of a usage report; a present but unusable value is a malformed response, not a zero. */
-function countOf(usage, field) {
-	const value = usage[field];
-	if (value === void 0) return void 0;
-	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) throw new LlmError(`llm-service-lite: openai-responses stream reported an invalid ${field}`, "MALFORMED_RESPONSE");
-	return value;
-}
-/**
-* The harness's disjoint token accounting for one terminal event.
-*
-* This API reports a prompt total with the cached and cache-written parts
-* inside it, so those are subtracted out to reach the uncached input count the
-* harness contracts for; the total stays the provider's own arithmetic.
-* @param usage - the terminal event's usage object, when it carried one.
-* @returns token usage, or undefined when the stream reported none.
-*/
-function usageOf(usage) {
-	if (usage === void 0) return void 0;
-	const input = countOf(usage, "input_tokens");
-	const output = countOf(usage, "output_tokens");
-	if (input === void 0 || output === void 0) return void 0;
-	const details = asRecord(usage["input_tokens_details"]);
-	const cacheRead = countOf(details, "cached_tokens") ?? 0;
-	const cacheWrite = countOf(details, "cache_write_tokens") ?? 0;
-	return {
-		inputTokens: Math.max(0, input - cacheRead - cacheWrite),
-		outputTokens: output,
-		totalTokens: input + output,
-		cacheReadTokens: cacheRead,
-		cacheWriteTokens: cacheWrite
-	};
-}
-/**
-* The harness finish reason for one terminal event.
-*
-* This protocol reports a status rather than a reason, and a stream that ended
-* on an explicit end-of-stream sentinel without one is still finished: the
-* content decides whether it stopped for a call, which is what the harness
-* routes on.
-* @param status - provider status of the terminal event, when one arrived.
-* @param incompleteReason - why an incomplete response stopped, when stated.
-* @param sawRefusal - whether the response refused the request.
-* @param hasToolCalls - whether the response carried a tool call.
-* @param sawEnd - whether an end-of-stream sentinel stood in for the status.
-* @returns the finish reason, or undefined when the stream never terminated.
-*/
-function finishReasonOf(status, incompleteReason, sawRefusal, hasToolCalls, sawEnd) {
-	if (status === "incomplete" && incompleteReason === "max_output_tokens") return { kind: "max-tokens" };
-	if (sawRefusal) return { kind: "stop" };
-	if (hasToolCalls) return { kind: "tool-calls" };
-	if (status === "completed" || status === "incomplete") return { kind: "stop" };
-	if (sawEnd) return { kind: "stop" };
-}
-/** The encrypted reasoning payload one serialized item carries, when it has one. */
-function encryptedPayloadOf(serialized) {
-	let parsed;
-	try {
-		parsed = JSON.parse(serialized);
-	} catch (_unreadableReplayItem) {
-		return;
-	}
-	const encrypted = asRecord(parsed)["encrypted_content"];
-	return typeof encrypted === "string" && encrypted.length > 0 ? encrypted : void 0;
-}
-/**
-* Translate one Responses event stream into harness chunks.
-*
-* @param events - decoded JSON events in arrival order.
-* @param sawSentinel - reports whether the transport delivered an end-of-stream
-*   sentinel; a gateway may end the turn with one instead of a terminal event.
-* @returns the chunk stream, ending with exactly one terminal `finish`.
-* @throws LlmError when the stream carries an in-band failure, when it was cut
-*   off, or when it ended without stating an outcome.
-*/
-async function* translateResponsesStream(events, sawSentinel) {
-	/** Blocks by the provider identity they were opened under. */
-	const slots = /* @__PURE__ */ new Map();
-	/** Blocks by the provider's item id, which `output_item.done` may arrive without an index for. */
-	const byItemId = /* @__PURE__ */ new Map();
-	/** The item id one output index belongs to, announced before its deltas arrive. */
-	const itemIdByIndex = /* @__PURE__ */ new Map();
-	const replay = [];
-	let nextIndex = 0;
-	let responseId;
-	let status;
-	let incompleteReason;
-	let usage;
-	let sawRefusal = false;
-	let sawOutput = false;
-	let terminal = false;
-	/** Open the block for one provider identity, reporting whether it is new. */
-	const ensure = (key, kind) => {
-		const existing = slots.get(key);
-		if (existing !== void 0) return {
-			slot: existing,
-			started: false
-		};
-		const entry = kind === "tool-call" ? { type: "tool-call" } : kind === "text" ? { type: "text" } : { type: "reasoning" };
-		const slot = {
-			index: nextIndex,
-			kind,
-			entry,
-			text: "",
-			arguments: "",
-			id: "",
-			name: "",
-			closed: false
-		};
-		nextIndex += 1;
-		slots.set(key, slot);
-		replay.push(entry);
-		return {
-			slot,
-			started: true
-		};
-	};
-	/** Image items already written, so a terminal event does not repeat one. */
-	const writtenImages = /* @__PURE__ */ new Set();
-	/**
-	* Summary parts whose paragraph separator is owed to a following part.
-	* Emitting it at `part.done` would leave the block's last part with a
-	* trailing blank line, because the closing item's authoritative text is the
-	* summaries joined without one.
-	*/
-	const pendingSeparators = /* @__PURE__ */ new Set();
-	/**
-	* Chunks one image-generation item contributes: this protocol returns the
-	* finished picture inside the item, so the image is one whole block rather
-	* than a stream of fragments.
-	*/
-	const writeImage = (item) => {
-		const result = asText(item["result"]);
-		if (result === void 0 || result.length === 0) return [];
-		const index = nextIndex;
-		nextIndex += 1;
-		sawOutput = true;
-		return [{
-			type: "block-start",
-			index,
-			blockType: "image"
-		}, {
-			type: "generated-image",
-			index,
-			...encodedImage(result, "the Responses endpoint")
-		}];
-	};
-	const announce = (slot) => ({
-		type: "block-start",
-		index: slot.index,
-		blockType: slot.kind
-	});
-	const close = (slot) => {
-		slot.closed = true;
-		return slot.kind === "tool-call" ? {
-			type: "block-end",
-			index: slot.index,
-			block: {
-				type: "tool-call",
-				id: ToolCallId(slot.id),
-				name: slot.name,
-				arguments: slot.arguments
-			}
-		} : {
-			type: "block-end",
-			index: slot.index,
-			block: {
-				type: slot.kind,
-				text: slot.text
-			}
-		};
-	};
-	/** Remember which item a block came from, so the terminal event can address it. */
-	const identify = (slot, itemId) => {
-		if (itemId === void 0 || itemId.length === 0) return;
-		byItemId.set(itemId, slot);
-		slot.entry.itemId = itemId;
-	};
-	/**
-	* Keep the provider's own reasoning item with its block, which is what a
-	* model declaring encrypted replay hands back verbatim on the next request.
-	*
-	* The newest copy usually wins — the terminal event is authoritative — but a
-	* copy that lost the payload an earlier copy carried must not replace it:
-	* Azure-style endpoints repeat a reasoning item in `response.completed`
-	* without its `encrypted_content`, and that payload is exactly what a
-	* stateless follow-up turn needs.
-	*/
-	const keepItem = (slot, item) => {
-		const id = asText(item["id"]);
-		if (slot.entry.type !== "reasoning" || item["type"] !== "reasoning") return;
-		if (id === void 0 || id.length === 0) return;
-		const next = JSON.stringify(item);
-		if (slot.entry.item !== void 0 && encryptedPayloadOf(slot.entry.item) !== void 0 && encryptedPayloadOf(next) === void 0) return;
-		slot.entry.item = next;
-	};
-	/**
-	* Write the block one authoritative call item stands for: a call whose
-	* fragments already streamed is completed, and one that never announced
-	* itself — an endpoint that only reports it at the end — is written whole.
-	* @param item - the authoritative call item.
-	* @param itemId - the provider's id for the item.
-	* @returns chunks that open and close the block.
-	*/
-	function* writeCall(item, itemId) {
-		if (slots.get(`call:${itemId}`)?.closed === true) return;
-		const { slot, started } = ensure(`call:${itemId}`, "tool-call");
-		if (slot.id.length === 0) slot.id = asText(item["call_id"]) ?? itemId;
-		slot.name = asText(item["name"]) ?? slot.name;
-		slot.arguments = asText(item["arguments"]) ?? slot.arguments;
-		identify(slot, itemId);
-		sawOutput = true;
-		if (started) yield {
-			type: "block-start",
-			index: slot.index,
-			blockType: "tool-call"
-		};
-		yield close(slot);
-	}
-	/**
-	* Write the block one authoritative text or reasoning item stands for.
-	*
-	* A block the deltas already carried is closed with the longer of the two —
-	* an endpoint that sends the rest of its text only in the closing item would
-	* otherwise lose it — while a block that never opened is written here in
-	* full, so a provider that does not stream still produces its message.
-	* @param item - the authoritative item.
-	* @param kind - which block the item stands for.
-	* @param key - the provider identity its deltas used, when there was one.
-	* @param itemId - the provider's id for the item, when it named one.
-	* @returns chunks that open and close the block.
-	*/
-	function* writeItem(item, kind, key, itemId) {
-		const authoritative = kind === "text" ? messageItemText(item) : reasoningItemText(item);
-		const existing = (key === void 0 ? void 0 : slots.get(key)) ?? (itemId === void 0 ? void 0 : byItemId.get(itemId));
-		if (existing === void 0) {
-			if (authoritative.length === 0) return;
-			const { slot } = ensure(key ?? `item:${kind}:${String(nextIndex)}`, kind);
-			sawOutput = true;
-			slot.text = authoritative;
-			identify(slot, itemId);
-			keepItem(slot, item);
-			yield announce(slot);
-			yield kind === "text" ? {
-				type: "text-delta",
-				index: slot.index,
-				text: authoritative
-			} : {
-				type: "reasoning-delta",
-				index: slot.index,
-				text: authoritative
-			};
-			yield close(slot);
-			return;
-		}
-		if (existing.closed) return;
-		identify(existing, itemId);
-		keepItem(existing, item);
-		if (authoritative.startsWith(existing.text) && authoritative.length > existing.text.length) {
-			const suffix = authoritative.slice(existing.text.length);
-			existing.text = authoritative;
-			yield kind === "text" ? {
-				type: "text-delta",
-				index: existing.index,
-				text: suffix
-			} : {
-				type: "reasoning-delta",
-				index: existing.index,
-				text: suffix
-			};
-		}
-		yield close(existing);
-	}
-	for await (const event of events) {
-		const type = event["type"];
-		if (type === "error") throw classifyFailure(event, void 0);
-		if (type === "response.failed") throw classifyFailure(asRecord(event["response"])["error"] ?? event, void 0);
-		if (type === "response.created") {
-			const id = asText(asRecord(event["response"])["id"]);
-			if (id !== void 0 && id.length > 0) responseId = id;
-			continue;
-		}
-		if (type === "response.output_item.added") {
-			const item = asRecord(event["item"]);
-			const itemId = asText(item["id"]);
-			const outputIndex = event["output_index"];
-			if (item["type"] === "function_call" && itemId !== void 0 && itemId.length > 0) {
-				const { slot, started } = ensure(`call:${itemId}`, "tool-call");
-				slot.id = asText(item["call_id"]) ?? itemId;
-				slot.name = asText(item["name"]) ?? "";
-				slot.arguments = asText(item["arguments"]) ?? "";
-				identify(slot, itemId);
-				sawOutput = true;
-				if (started) yield announce(slot);
-				yield {
-					type: "tool-call-delta",
-					index: slot.index,
-					id: ToolCallId(slot.id),
-					name: slot.name,
-					argumentsDelta: ""
-				};
-				continue;
-			}
-			if ((item["type"] === "message" || item["type"] === "reasoning") && typeof outputIndex === "number") {
-				if (itemId !== void 0 && itemId.length > 0) itemIdByIndex.set(outputIndex, itemId);
-				const key = `${item["type"] === "message" ? "text" : "reasoning"}:${String(outputIndex)}`;
-				const slot = slots.get(key);
-				if (slot !== void 0) identify(slot, itemId);
-			}
-			continue;
-		}
-		if (type === "response.output_text.delta" || type === "response.refusal.delta") {
-			const delta = asText(event["delta"]);
-			if (delta === void 0 || delta.length === 0) continue;
-			if (type === "response.refusal.delta") sawRefusal = true;
-			const outputIndex = event["output_index"];
-			const { slot, started } = ensure(`text:${String(outputIndex)}`, "text");
-			if (typeof outputIndex === "number") identify(slot, itemIdByIndex.get(outputIndex));
-			sawOutput = true;
-			if (started) yield announce(slot);
-			slot.text += delta;
-			yield {
-				type: "text-delta",
-				index: slot.index,
-				text: delta
-			};
-			continue;
-		}
-		if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
-			const delta = asText(event["delta"]);
-			if (delta === void 0 || delta.length === 0) continue;
-			const outputIndex = event["output_index"];
-			const key = `reasoning:${String(outputIndex)}`;
-			const { slot, started } = ensure(key, "reasoning");
-			if (typeof outputIndex === "number") identify(slot, itemIdByIndex.get(outputIndex));
-			sawOutput = true;
-			if (started) yield announce(slot);
-			if (pendingSeparators.delete(key)) {
-				slot.text += "\n\n";
-				yield {
-					type: "reasoning-delta",
-					index: slot.index,
-					text: "\n\n"
-				};
-			}
-			slot.text += delta;
-			yield {
-				type: "reasoning-delta",
-				index: slot.index,
-				text: delta
-			};
-			continue;
-		}
-		if (type === "response.reasoning_summary_part.done") {
-			const key = `reasoning:${String(event["output_index"])}`;
-			const slot = slots.get(key);
-			if (slot === void 0 || slot.text.length === 0) continue;
-			pendingSeparators.add(key);
-			continue;
-		}
-		if (type === "response.function_call_arguments.delta") {
-			const itemId = asText(event["item_id"]);
-			if (itemId === void 0 || itemId.length === 0) continue;
-			const delta = asText(event["delta"]) ?? "";
-			const { slot, started } = ensure(`call:${itemId}`, "tool-call");
-			if (slot.id.length === 0) slot.id = itemId;
-			identify(slot, itemId);
-			sawOutput = true;
-			if (started) yield announce(slot);
-			slot.arguments += delta;
-			yield {
-				type: "tool-call-delta",
-				index: slot.index,
-				id: ToolCallId(slot.id),
-				argumentsDelta: delta
-			};
-			continue;
-		}
-		if (type === "response.function_call_arguments.done") {
-			const itemId = asText(event["item_id"]);
-			const slot = itemId === void 0 ? void 0 : slots.get(`call:${itemId}`);
-			const arguments_ = asText(event["arguments"]);
-			if (slot !== void 0 && arguments_ !== void 0) slot.arguments = arguments_;
-			continue;
-		}
-		if (type === "response.output_item.done" || type === "response.completed" || type === "response.incomplete") {
-			const response = asRecord(event["response"]);
-			if (type === "response.output_item.done") {
-				const item = asRecord(event["item"]);
-				const itemId = asText(item["id"]);
-				const outputIndex = event["output_index"];
-				if (item["type"] === "function_call") {
-					if (itemId === void 0) continue;
-					for (const chunk of writeCall(item, itemId)) yield chunk;
-					continue;
-				}
-				if (item["type"] === "image_generation_call") {
-					if (itemId !== void 0) writtenImages.add(itemId);
-					for (const chunk of writeImage(item)) yield chunk;
-					continue;
-				}
-				if (item["type"] === "message" || item["type"] === "reasoning") {
-					const kind = item["type"] === "message" ? "text" : "reasoning";
-					const key = typeof outputIndex === "number" ? `${kind}:${String(outputIndex)}` : void 0;
-					for (const chunk of writeItem(item, kind, key, itemId)) yield chunk;
-				}
-				continue;
-			}
-			const id = asText(response["id"]);
-			if (id !== void 0 && id.length > 0) responseId = id;
-			const responseStatus = asText(response["status"]);
-			if (responseStatus !== void 0) status = responseStatus;
-			const reason = asText(asRecord(response["incomplete_details"])["reason"]);
-			if (reason !== void 0) incompleteReason = reason;
-			usage = asRecord(response["usage"]);
-			terminal = true;
-			for (const item of asArray(response["output"])) {
-				const record = asRecord(item);
-				const itemId = asText(record["id"]);
-				const outputIndex = record["output_index"];
-				if (record["type"] === "function_call") {
-					if (itemId === void 0) continue;
-					for (const chunk of writeCall(record, itemId)) yield chunk;
-					continue;
-				}
-				if (record["type"] === "image_generation_call") {
-					if (itemId !== void 0 && writtenImages.has(itemId)) continue;
-					for (const chunk of writeImage(record)) yield chunk;
-					continue;
-				}
-				if (record["type"] === "message" || record["type"] === "reasoning") {
-					const kind = record["type"] === "message" ? "text" : "reasoning";
-					const known = itemId === void 0 ? void 0 : byItemId.get(itemId);
-					if (known !== void 0) keepItem(known, record);
-					const key = typeof outputIndex === "number" ? `${kind}:${String(outputIndex)}` : void 0;
-					for (const chunk of writeItem(record, kind, key, itemId)) yield chunk;
-				}
-			}
-			continue;
-		}
-	}
-	if (!terminal && !sawSentinel()) throw new LlmError("llm-service-lite: openai-responses stream ended before a terminal event", "TRANSPORT");
-	for (const slot of slots.values()) if (!slot.closed) yield close(slot);
-	if (!sawOutput) throw new LlmError("llm-service-lite: openai-responses response carried no content", "EMPTY_RESPONSE");
-	const hasToolCalls = [...slots.values()].some((slot) => slot.kind === "tool-call");
-	const finish = finishReasonOf(status, incompleteReason, sawRefusal, hasToolCalls, sawSentinel());
-	if (finish === void 0) throw new LlmError("llm-service-lite: openai-responses stream ended without an outcome", "TRANSPORT");
-	const tokens = usageOf(usage);
-	if (tokens !== void 0) yield {
-		type: "usage",
-		usage: tokens
-	};
-	yield {
-		type: "finish",
-		reason: finish,
-		replayState: {
-			response: {
-				kind: RESPONSES_REPLAY_KIND,
-				version: 1,
-				...status === void 0 ? {} : { stopReason: status },
-				...responseId === void 0 ? {} : { responseId }
-			},
-			blocks: replay
-		}
-	};
-}
-//#endregion
-//#region lib/types/sse.js
-/**
-* Server-sent-event framing shared by this adapter's transports.
-*
-* The idle pulse is raised on data frames only. A gateway that keeps a stalled
-* connection alive with `: ping` comments would otherwise renew the watchdog
-* forever, which is exactly the half-open connection the watchdog exists to
-* catch.
-*
-* The parser dispatches an event only when a blank line terminates it. A
-* gateway that closes the connection right after its last event's single
-* newline — observed with endpoints that end on `[DONE]` or `message_stop`
-* without the conventional trailing blank line — would otherwise lose that
-* frame and turn a complete response into an apparent cut-off. The reader
-* therefore appends the missing terminator at end of stream.
-*
-* @module dsh-llm-service-lite/sse
-*/
-/** The protocol's end-of-stream sentinel; it carries no JSON payload. */
-const DONE_SENTINEL = "[DONE]";
-/**
-* Ceiling on one buffered SSE event. An endpoint that streams bytes without
-* ever emitting an event boundary would otherwise grow the parser buffer
-* without bound; exceeding the ceiling is a deterministic protocol failure.
-* (Matches the reference transport's 8 MiB guard.)
-*/
-const MAX_SSE_EVENT_CHARS = 8388608;
-/**
-* One provider event stream, decoded frame by frame.
-*
-* `[DONE]` terminates the stream and is remembered rather than yielded, so a
-* caller can tell a clean shutdown from a connection that simply stopped. It is
-* the chat-completions sentinel; a protocol whose terminal event is in-band (a
-* Messages `message_stop`) never sees it, and a gateway that appends one anyway
-* is treated as having terminated the stream.
-*/
-var SseReader = class {
-	done = false;
-	body;
-	activity;
-	/**
-	* @param body - response bytes to decode.
-	* @param activity - pulse raised for every data frame, never for a comment.
-	*/
-	constructor(body, activity) {
-		this.body = body;
-		this.activity = activity;
-	}
-	/** Whether the stream delivered its `[DONE]` sentinel. */
-	get sawDone() {
-		return this.done;
-	}
-	/**
-	* Decode the stream into JSON events until the sentinel or the last frame.
-	* @returns the parsed events in arrival order.
-	* @throws LlmError `MALFORMED_RESPONSE` when a frame is invalid JSON or
-	*   exceeds the buffer ceiling, and `TRANSPORT` when the connection ended
-	*   inside a frame whose remainder never arrived.
-	*/
-	async *events() {
-		let flushed = false;
-		const terminate = new TransformStream({ flush(controller) {
-			flushed = true;
-			controller.enqueue("\n\n");
-		} });
-		const reader = this.body.pipeThrough(new TextDecoderStream()).pipeThrough(terminate).pipeThrough(new EventSourceParserStream({ maxBufferSize: MAX_SSE_EVENT_CHARS })).getReader();
-		try {
-			while (true) {
-				let next;
-				try {
-					next = await reader.read();
-				} catch (error) {
-					throw this.framingFailure(error);
-				}
-				if (next.done) return;
-				const frame = next.value;
-				if (frame.data === DONE_SENTINEL) {
-					this.done = true;
-					return;
-				}
-				if (frame.data.length === 0) {
-					this.activity();
-					continue;
-				}
-				this.activity();
-				let raw;
-				try {
-					raw = JSON.parse(frame.data);
-				} catch (_invalidSseJson) {
-					throw new LlmError(flushed ? "llm-service-lite: provider stream ended inside an incomplete frame" : "llm-service-lite: provider stream contains invalid JSON", flushed ? "TRANSPORT" : "MALFORMED_RESPONSE");
-				}
-				if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
-				yield raw;
-			}
-		} finally {
-			await reader.cancel().catch(() => {});
-		}
-	}
-	/** Classify one failure raised by the framing pipeline itself. */
-	framingFailure(error) {
-		if (error instanceof ParseError) return new LlmError(`llm-service-lite: provider stream exceeded ${String(MAX_SSE_EVENT_CHARS)} buffered characters without an event boundary`, "MALFORMED_RESPONSE", { cause: error });
-		return error instanceof LlmError ? error : new LlmError("llm-service-lite: provider stream framing failed", "TRANSPORT", { cause: error });
-	}
-};
 //#endregion
 //#region lib/types/adapter.js
 /**
-* The OWC-style adapter: one instance serving every configured route.
+* The harness adapter: one instance serving every configured route.
 *
-* A call captures its route's profile before its first await — the endpoint,
-* the credential reference, the protocol, and the model's declared facts all
-* come from one immutable resolution. A configuration change during the call
-* therefore cannot swap the endpoint or the capabilities under a request that
-* already started, which is the same guarantee the seam's per-step call freeze
-* gives every adapter.
+* The wires themselves belong to `@snnh/llm-api`; this class owns what the
+* harness seam asks of an adapter and what a durable session needs around a
+* call:
+*
+* - **Route facts** — display metadata, the catalog the profile declares, the
+*   provider's retry policy, and the image projection the request will apply.
+* - **Admission** — one abortable queue per route, so a swarm queues instead of
+*   discovering the endpoint's limit as a wave of 429s.
+* - **Time** — an idle watchdog that reports `TIMEOUT` in the harness
+*   vocabulary and stops pulsing on frames the endpoint actually sends.
+* - **Freezing** — a call captures its route before its first await, so a
+*   configuration change mid-call cannot swap the endpoint or the capabilities
+*   under a request that already started.
 *
 * @module dsh-llm-service-lite/adapter
 */
@@ -4663,22 +4264,7 @@ var __disposeResources = (function(SuppressedError) {
 	return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
 });
 /** Timeout code stamped on this adapter's idle watchdog. */
-const IDLE_CODE = "OWC_STREAM_IDLE";
-/** Every protocol this adapter serves, by the name a profile declares. */
-const TRANSPORTS = {
-	"openai-chat-completions": {
-		request: chatRequest,
-		translate: translateChatStream
-	},
-	"anthropic-messages": {
-		request: anthropicRequest,
-		translate: translateAnthropicStream
-	},
-	"openai-responses": {
-		request: responsesRequest,
-		translate: translateResponsesStream
-	}
-};
+const IDLE_CODE = "LLM_SERVICE_LITE_STREAM_IDLE";
 /** One route's facts, or a refusal naming the route a configuration no longer declares. */
 function requireProfile(profiles, provider) {
 	const profile = profiles.get(provider);
@@ -4689,21 +4275,39 @@ function requireProfile(profiles, provider) {
 var OwcProfilesAdapter = class extends LlmAdapter {
 	dependencies;
 	/**
-	* @param dependencies - live profile, limiter, and credential resolution.
+	* @param dependencies - live profile, limiter, credential, and runtime resolution.
 	*/
 	constructor(dependencies) {
 		super();
 		this.dependencies = dependencies;
+		this.reuse = dependencies.reuse ?? new PrefixReuseLedger();
+		// DSH-Android: an adapter constructed outside `apply` (tests, embedders) still gets a
+		// runtime; 0.5.1 requires one to be injected.
+		this.runtime = dependencies.runtime ?? new LlmApiRuntime();
+		// DSH-Android (patch 17): base URLs that refused an echoed reasoning field once (HTTP 400 naming it).
+		this.refusedEcho = new Set();
 	}
+	/**
+	* Prefix reuse of every turn this adapter has streamed, per route and model.
+	* A caller reads `of()` for one route or `snapshot()` for all of them.
+	*/
+	reuse;
+	/**
+	* The route's display facts. A route the configuration no longer declares
+	* still names itself, so a selection surface holding a stale name reads a
+	* usable entry rather than nothing.
+	*/
 	providerInfo(provider) {
 		return {
 			id: provider,
 			name: this.dependencies.profiles().get(provider)?.displayName ?? provider
 		};
 	}
+	/** The retry policy the route's profile declared, executed by the recovery layer. */
 	providerRetryPolicy(provider) {
 		return this.dependencies.profiles().get(provider)?.retryPolicy;
 	}
+	/** The models the route declares, in configuration order; a removed route serves none. */
 	listModels(provider) {
 		const profile = this.dependencies.profiles().get(provider);
 		return Promise.resolve(profile === void 0 ? [] : catalogModels(profile));
@@ -4749,6 +4353,11 @@ var OwcProfilesAdapter = class extends LlmAdapter {
 			};
 		});
 	}
+	/**
+	* Stream one call. The generator resolves the route when it is first
+	* iterated, so an unconfigured route surfaces as a stream failure the
+	* harness normalizes rather than as a synchronous throw here.
+	*/
 	stream(options) {
 		return this.generate(options);
 	}
@@ -4772,22 +4381,23 @@ var OwcProfilesAdapter = class extends LlmAdapter {
 			let iterator;
 			let lease;
 			try {
-				lease = await this.dependencies.limiter(profile.provider).acquire(signal);
+				lease = await this.dependencies.limiter(profile.provider, profile.maxConcurrent).acquire(signal);
 				iterator = this.request(options, profile, watchdog.signal, () => {
 					watchdog.pulse();
 				});
+				const chunks = iterator[Symbol.asyncIterator]();
 				while (true) {
-					const next = await watchdog.next(iterator);
+					const next = await watchdog.next(chunks);
 					if (next.done) return;
 					yield next.value;
 				}
 			} catch (error) {
 				if (timeoutOf(watchdog.signal, IDLE_CODE) !== void 0) throw new LlmError(`llm-service-lite: provider "${profile.provider}" stream idle timeout`, "TIMEOUT", { cause: error });
-				throw classifyTransport(error, options.signal?.aborted === true);
+				throw failureFor(error, profile, options);
 			} finally {
-				lease?.release();
 				consumer.abort();
-				if (iterator !== void 0) iterator.return(void 0).catch(() => {});
+				if (iterator !== void 0) iterator[Symbol.asyncIterator]().return?.(void 0)?.catch(() => {});
+				lease?.release();
 			}
 		} catch (e_1) {
 			env_1.error = e_1;
@@ -4796,70 +4406,392 @@ var OwcProfilesAdapter = class extends LlmAdapter {
 			__disposeResources(env_1);
 		}
 	}
-	/** Issue the HTTP request and translate its event stream. */
+	/** Resolve the route, prepare its images, and carry the library's stream. */
 	async *request(options, profile, signal, activity) {
 		signal.throwIfAborted();
 		const model = modelOf(profile, options.model);
 		const apiKey = await this.dependencies.resolveApiKey(profile);
+		// DSH-Android (patch 18): secret headers resolve per request, like the key.
+		const secretHeaders = await (this.dependencies.resolveHeaders?.(profile) ?? {});
 		const versions = await prepareRequestImages(model, options.messages, this.dependencies.resolveAttachments?.(), profile.imageRequestBudget, signal);
 		signal.throwIfAborted();
-		const transport = TRANSPORTS[profile.interfaceType];
-		const request = transport.request(profile, model, options, apiKey, versions);
-		const response = await fetch(request.url, {
-			method: "POST",
-			headers: request.headers,
-			body: request.body,
-			signal,
-			redirect: "error"
-		});
-		if (!response.ok) {
-			const text = await response.text();
-			let raw;
+		// DSH-Android (patch 18): the route's User-Agent token and per-session header travel with the call.
+		const llm = this.runtime.instanceFor(profile, apiKey, model, secretHeaders, options.sessionId);
+		// DSH-Android (patch 17): an endpoint may refuse the echoed reasoning field with HTTP 400 naming it
+		// ("property 'reasoning' is unsupported"). Retry that turn once without the echo, and remember the
+		// refusal for this endpoint so later turns do not send it again.
+		const echoKey = `${profile.provider}\0${profile.baseURL ?? ""}`;
+		let echoDisabled = this.refusedEcho.has(echoKey);
+		for (let attempt = 0; ; attempt += 1) {
+			const request = chatRequestOf(options, profile, model, versions, signal, echoDisabled);
+			const hadEcho = request.messages.some((message) => message.role === "assistant" && message.reasoning !== void 0);
+			// DSH-Android (patch 16): @snnh/llm-api silently skips a chat-completions SSE frame that is not
+			// JSON. Validate the raw frames here so a malformed response is a terminal MALFORMED_RESPONSE,
+			// not a truncated-but-successful turn.
+			let malformed;
+			const events = llm.chatStream(request, {
+				signal,
+				onRawEvent: (raw) => {
+					activity();
+					if (profile.interfaceType !== "openai-chat-completions" || malformed !== void 0) return;
+					if (typeof raw !== "string" || raw.trim() === "" || raw.trim() === "[DONE]") return;
+					try {
+						JSON.parse(raw);
+					} catch (error) {
+						malformed = error;
+					}
+				}
+			});
 			try {
-				raw = JSON.parse(text);
-			} catch (_nonJsonGatewayError) {
-				raw = { message: text.slice(0, 2e3) };
+				for await (const chunk of translateStream(events, {
+					provider: profile.provider,
+					interfaceType: profile.interfaceType,
+					baseURL: profile.baseURL
+				})) {
+					if (chunk.type === "usage") this.reuse.record(profile.provider, model.id, chunk.usage);
+					yield chunk;
+				}
+				if (malformed !== void 0) throw new LlmError(`llm-service-lite: could not parse the provider's response: ${errorText(malformed)}`, "MALFORMED_RESPONSE", { cause: malformed });
+				return;
+			} catch (error) {
+				const refusedEcho = /property ['"]reasoning['"] is unsupported|messages\.\d+.*reasoning.*unsupported/iu.test(causeText(error));
+				if (attempt === 0 && hadEcho && !echoDisabled && refusedEcho) {
+					this.refusedEcho.add(echoKey);
+					echoDisabled = true;
+					continue;
+				}
+				throw error;
 			}
-			throw classifyFailure(raw, response.status, response.headers);
 		}
-		if (response.body === null) throw new LlmError(`llm-service-lite: provider "${profile.provider}" returned no response body`, "EMPTY_RESPONSE");
-		const reader = new SseReader(response.body, activity);
-		yield* this.materializeImages(model, transport.translate(reader.events(), () => reader.sawDone));
+	}
+};
+/**
+* The harness failure one thrown value becomes, with the caller's own abort
+* reported as itself rather than as a provider fault.
+*/
+function failureFor(error, profile, options) {
+	return translateFailure(error, profile.provider, options.signal?.aborted === true, profile.baseURL);
+}
+/** Concatenated messages down an error cause chain, used only to recognize a refused echoed field. */
+function causeText(error) {
+	const parts = [];
+	for (let current = error, depth = 0; current !== void 0 && current !== null && depth < 5; depth += 1, current = current.cause) {
+		if (typeof current.message === "string" && current.message.length > 0) parts.push(current.message);
+	}
+	return parts.join(" | ");
+}
+//#endregion
+//#region lib/types/api-key.js
+/**
+* The one definition of a usable provider credential for this plugin.
+*
+* The harness no longer exports `assertUsableApiKey` from `@deepseek-ai/dsh-llm`
+* (the `./api-key` module is gone), so the diagnosis lives here. The rule it
+* encodes is a transport invariant rather than one provider's policy: a key
+* reaches an HTTP header, `fetch` refuses a value outside printable ASCII, and
+* a padded key has one unambiguous reading.
+* Trimming is therefore silent while every other defect is reported, and the
+* key itself never enters the message — echoing any part of a secret into a log
+* or a UI is the failure this diagnosis exists to avoid.
+*
+* @module dsh-llm-service-lite/api-key
+*/
+/**
+* Characters an HTTP header value carries verbatim and every known provider
+* key uses: printable ASCII, space excluded. Latin-1 is excluded deliberately:
+* a header could carry it, but no provider issues it, and admitting it trades a
+* locally explained refusal for an opaque 401.
+*/
+const LEGAL_API_KEY = /^[\x21-\x7E]+$/u;
+/**
+* Judge one *supplied* API key, trimming surrounding whitespace first.
+* @param raw - the key exactly as configured, stored, or typed.
+* @returns the trimmed key, or why it cannot be used.
+*/
+function normalizeApiKey(raw) {
+	const value = raw.trim();
+	if (value.length === 0) return {
+		ok: false,
+		reason: "empty"
+	};
+	if (!LEGAL_API_KEY.test(value)) return {
+		ok: false,
+		reason: "illegalCharacters"
+	};
+	return {
+		ok: true,
+		value
+	};
+}
+/**
+* Accept one supplied credential, or refuse it as unusable.
+* @param raw - the credential exactly as supplied.
+* @param pkg - the refusing package name, prefixed to the diagnostic.
+* @param ref - the credential reference the value resolved through.
+* @returns the trimmed, usable key.
+* @throws LlmError `INVALID_CREDENTIAL` naming the setting to fix, never the value.
+*/
+function assertUsableApiKey(raw, pkg, ref) {
+	const checked = normalizeApiKey(raw);
+	if (checked.ok) return checked.value;
+	throw new LlmError(checked.reason === "empty" ? `${pkg}: the API key resolved from ${ref} is blank; set ${ref} to the raw key (the web Models page writes it) or export it in the launching environment` : `${pkg}: the API key resolved from ${ref} contains characters no HTTP header can carry; set ${ref} to the raw key alone (the web Models page writes it)`, "INVALID_CREDENTIAL");
+}
+//#endregion
+//#region lib/types/runtime.js
+/**
+* One `@snnh/llm-api` runtime per provider route.
+*
+* The library owns the wires: request bodies, authentication, retries, SSE
+* framing, error classification, and model discovery. This module owns the
+* translation of one resolved profile into the library's configuration and the
+* lifetime of the instance that configuration produces, so the adapter above it
+* only ever speaks two vocabularies — the harness message vocabulary and the
+* library's unified event stream.
+*
+* Two deliberate choices are visible here:
+*
+* - **Admission is not duplicated.** The library can queue per provider, but its
+*   queue is not abortable; this plugin holds each route to `maxConcurrent` with
+*   its own limiter, which is, so the library is told to admit every call.
+* - **Retries are not duplicated.** A provider retry policy belongs to the
+*   harness recovery layer (`providerRetryPolicy`), which repeats the whole
+*   stream. The library's own retry loop would repeat a request under a caller
+*   that already knows how, so it is capped at one attempt.
+*
+* @module dsh-llm-service-lite/runtime
+*/
+/**
+* The library's capabilities for one model, from the profile's declaration.
+*
+* `reasoningContent` is the library's switch for *replaying* `reasoning_content`,
+* which is what this plugin's `replayReasoning` states after the family
+* defaults are applied; the profile's own `reasoningContent` states the weaker
+* fact that the endpoint returns it, which the library has no separate field
+* for.
+*
+* @param profile - the route the model belongs to.
+* @param model - one resolved model.
+* @returns the library's capability declaration.
+*/
+function capabilitiesOf(profile, model) {
+	// DSH-Android (patch 22/23): the Responses wire takes only `effort` (no `thinking` switch), and
+	// @snnh/llm-api requires a thinkingStyle whenever an effort is declared. Upstream 0.5.1 leaves
+	// openai-reasoning* families without one and passes a declared thinking switch through, so every
+	// effort-bearing Responses call was refused before leaving the adapter.
+	const isResponses = profile.interfaceType === "openai-responses";
+	const thinkingStyle = model.thinkingStyle ?? (isResponses && model.effort.length > 0 ? "extended" : void 0);
+	return {
+		modalities: [...model.modalities],
+		tools: model.tools,
+		effort: [...model.effort],
+		...model.thinking.length === 0 || isResponses ? {} : { thinking: [...model.thinking] },
+		...thinkingStyle === void 0 ? {} : { thinkingStyle },
+		reasoningContent: model.replayReasoning,
+		responsesEncryptedReplay: model.encryptedReplay,
+		...model.toolUpdate === void 0 ? {} : { deferLoading: true },
+		...profile.interfaceType === "anthropic-messages" && model.effort.length > 0 ? { outputConfigEffort: true } : {}
+	};
+}
+/**
+* The one family every route declares, and every model of it binds to.
+*
+* A family groups models that share a wire, an endpoint, and a set of defaults.
+* A route here already is that group — the provider states the wire and the
+* endpoint, and each model states its own capacities — so the family itself
+* declares nothing and nothing is inherited from it.
+*
+* Binding every model to it says which group the route is in, and keeps the
+* library from reporting a model that resolves through its provider alone —
+* a warning rather than an error since 0.3.1, but one a route that knows its own
+* shape has no reason to produce.
+*/
+const LLM_API_FAMILY = "default";
+/**
+* One model as the library declares it.
+*
+* The output cap the library sends when a caller states none is whatever the
+* profile declared, else the number the wire itself requires: the family's
+* documented cap on Messages, the model's declared capacity on Responses. A
+* chat-completions request that asked for no cap still sends none, so an
+* endpoint that defaults its own ceiling keeps it.
+*
+* @param profile - the route the model belongs to.
+* @param model - one resolved model.
+* @returns the library's model entry.
+*/
+function modelConfigOf(profile, model) {
+	const defaultMaxTokens = model.defaults.maxTokens ?? (profile.interfaceType === "anthropic-messages" ? anthropicMaxTokensOf(model.id) : profile.interfaceType === "openai-responses" ? model.maxTokens : void 0);
+	return {
+		id: model.id,
+		upstream: model.id,
+		family: LLM_API_FAMILY,
+		contextWindow: model.contextWindow,
+		maxOutput: model.maxTokens,
+		defaults: {
+			apply: true,
+			...model.defaults.temperature === void 0 ? {} : { temperature: model.defaults.temperature },
+			...model.defaults.topP === void 0 ? {} : { topP: model.defaults.topP },
+			...model.defaults.topK === void 0 ? {} : { topK: model.defaults.topK },
+			...defaultMaxTokens === void 0 ? {} : { maxTokens: defaultMaxTokens }
+		},
+		capabilities: capabilitiesOf(profile, model)
+	};
+}
+/**
+* The static headers every request of one route carries: the harness's own
+* attribution, then the profile's, then the Bearer spelling of a Messages
+* credential.
+*
+* A Messages endpoint authenticates with `x-api-key`, which the library writes
+* itself, while an Anthropic-compatible gateway may look for
+* `Authorization: Bearer` instead; both spellings travel so either endpoint
+* resolves the same credential. The profile's own headers come first so a
+* deployment that states one of them keeps it.
+*
+* @param profile - the route being described.
+* @param apiKey - the credential resolved for this instance, when it has one.
+* @returns headers for the library's provider entry.
+*/
+function headersOf(profile, apiKey, secretHeaders = {}, sessionId) {
+	return routeHeaders({
+		...attributionHeaders(),
+		...profile.headers,
+		...profile.interfaceType === "anthropic-messages" && apiKey !== void 0 && apiKey.length > 0 ? { authorization: `Bearer ${apiKey}` } : {}
+	}, profile, sessionId, secretHeaders);
+}
+/**
+* The library configuration for one route.
+*
+* `streamIdleTimeoutMs: 0` disables the library's own idle watchdog: the adapter
+* wraps every stream in the harness watchdog instead, which reports `TIMEOUT`
+* in the harness vocabulary and stops pulsing on data frames only.
+*
+* @param profile - the route being described.
+* @param apiKey - the credential resolved for this instance, when it has one.
+* @returns a complete, valid library configuration.
+*/
+function llmApiConfigOf(profile, apiKey, secretHeaders = {}, sessionId) {
+	return {
+		version: 1,
+		providers: [{
+			id: profile.provider,
+			interfaceType: LIBRARY_INTERFACE_TYPES[profile.interfaceType],
+			displayName: profile.displayName,
+			baseUrl: profile.baseURL,
+			headers: headersOf(profile, apiKey, secretHeaders, sessionId),
+			...apiKey === void 0 || apiKey.length === 0 ? {} : { apiKey },
+			caching: profile.promptCaching ? "explicit" : "auto",
+			includeUsage: profile.includeUsage,
+			...Object.keys(profile.extraBody).length === 0 ? {} : { extraBody: { ...profile.extraBody } },
+			streamIdleTimeoutMs: 0,
+			connectTimeoutMs: Math.max(1, Math.ceil(profile.streamIdleTimeoutMs)),
+			retry: { maxAttempts: 1 }
+		}],
+		families: [{ id: LLM_API_FAMILY }],
+		models: profile.models.map((model) => modelConfigOf(profile, model))
+	};
+}
+/**
+* On-demand model declarations one live route instance may accumulate beyond
+* the models its profile lists. A profile may leave its list empty and serve
+* any id a session names, but each new id rewrites the library configuration
+* and stays for the instance's lifetime, so an unbounded stream of ids would
+* grow without limit; past this cap the id must be declared in the profile.
+*/
+const MAX_DECLARED_MODELS = 128;
+/**
+* Declare one resolved model on a live instance, once.
+* @param instance - the route instance to extend.
+* @param profile - the route the model belongs to.
+* @param model - the model this call resolved.
+* @throws LlmError `INVALID_CONFIG` when the library refuses the extended configuration.
+*/
+function declare(instance, profile, model) {
+	if (instance.declared.has(model.id)) return;
+	if (instance.declared.size >= profile.models.length + MAX_DECLARED_MODELS) throw new LlmError(`llm-service-lite: provider "${profile.provider}" has already declared ${String(MAX_DECLARED_MODELS)} on-demand models; list model "${model.id}" in the profile to serve it`, "INVALID_CONFIG");
+	const config = {
+		...instance.config,
+		models: [...instance.config.models ?? [], modelConfigOf(profile, model)]
+	};
+	const result = instance.llm.apply(config);
+	if (!result.ok) throw new LlmError(`llm-service-lite: provider "${profile.provider}" cannot serve model "${model.id}": ` + result.diagnostics.map((diagnostic) => `${diagnostic.path}: ${diagnostic.message}`).join("; "), "INVALID_CONFIG");
+	instance.config = config;
+	instance.declared.add(model.id);
+}
+/**
+* The live library instances, one per route and credential.
+*
+* A profile object is already memoized by the plugin's configuration layer, so
+* its identity answers "did the route change?" without re-serializing it; the
+* resolved credential is compared by value because a profile keeps its
+* reference while the stored secret behind it rotates.
+*/
+var LlmApiRuntime = class {
+	options;
+	/** The instance last built for each resolved profile, with the route facts it carries. */
+	instances = /* @__PURE__ */ new WeakMap();
+	/** @param options - transport override for every instance this runtime builds. */
+	constructor(options = {}) {
+		this.options = options;
 	}
 	/**
-	* Commit every image the endpoint returned and republish it as a durable
-	* block.
+	* The library instance serving one route under one credential.
 	*
-	* The wire translators carry bytes, not attachments: this is the one place
-	* that knows the route, so it is where a route that never declared image
-	* output fails by name, where a deployment without an attachment provider
-	* fails rather than losing the picture, and where the session ends up
-	* holding a reference instead of base64.
+	* A profile may leave its model list empty — a deployment describes an
+	* endpoint and lets the family table answer for whatever id a session names.
+	* The library has no such fallback of its own, so the model this call resolved
+	* is declared before the call: the same facts this adapter reports through
+	* `resolveModel`, so the library's capability checks and request defaults act
+	* on exactly what the harness advertised.
 	*
-	* @param model - the route's declared facts for this model.
-	* @param chunks - the transport's chunk stream.
-	* @yields harness chunks, with each generated image replaced by its block.
+	* @param profile - resolved route.
+	* @param apiKey - credential resolved for this call, when the route authenticates.
+	* @param model - the model this call resolved, declared on demand when the profile omits it.
+	* @returns a live instance, built once per profile-and-credential pair.
+	* @throws LlmError `INVALID_CONFIG` when the library refuses the declared model.
 	*/
-	async *materializeImages(model, chunks) {
-		for await (const chunk of chunks) {
-			if (!isGeneratedImage(chunk)) {
-				yield chunk;
-				continue;
-			}
-			if (!model.imageOutput) throw new LlmError(`llm-service-lite: model "${model.id}" returned an image without declaring image output; declare capabilities.imageOutput on the model so the route states what it serves`, "UNSUPPORTED_CONTENT");
-			const attachments = this.dependencies.resolveAttachments?.();
-			if (attachments === void 0) throw new LlmError(`llm-service-lite: model "${model.id}" returned an image and no attachment provider is mounted; load @deepseek-ai/dsh-attachment-local (or another provider) to store it`, "INVALID_CONFIG");
-			const [attachment] = await attachments.saveImages([{
-				data: chunk.data,
-				mediaType: chunk.mediaType
-			}]);
-			if (attachment === void 0) throw new LlmError(`llm-service-lite: the attachment provider returned no reference for an image from "${model.id}"`, "EMPTY_RESPONSE");
-			yield {
-				type: "block-end",
-				index: chunk.index,
-				block: generatedImageBlock(attachment)
+	instanceFor(profile, apiKey, model, secretHeaders = {}, sessionId) {
+		const current = this.instances.get(profile);
+		const instance = current !== void 0 && current.apiKey === apiKey ? current : this.build(profile, apiKey, secretHeaders, sessionId);
+		// DSH-Android (patch 18): the session header and the per-request secret headers are not known
+		// when the route is first built; refresh the provider entry in place when they change. The
+		// library keeps its instance and re-reads the new configuration on the next call.
+		if (instance !== current) return this.finishDeclare(instance, profile, model);
+		const headers = headersOf(profile, apiKey, secretHeaders, sessionId);
+		if (!deepEqualJson(headers, instance.config.providers[0].headers)) {
+			const config = {
+				...instance.config,
+				providers: [{
+					...instance.config.providers[0],
+					headers
+				}]
 			};
+			const result = instance.llm.apply(config);
+			if (!result.ok) throw new LlmError(`llm-service-lite: provider "${profile.provider}" refused the route headers: ` + result.diagnostics.map((diagnostic) => `${diagnostic.path}: ${diagnostic.message}`).join("; "), "INVALID_CONFIG");
+			instance.config = config;
 		}
+		return this.finishDeclare(instance, profile, model);
+	}
+	/** Declare the resolved model (when the profile omitted it) and return the live library. */
+	finishDeclare(instance, profile, model) {
+		if (model !== void 0) declare(instance, profile, model);
+		return instance.llm;
+	}
+	/** Build and remember one route instance. */
+	build(profile, apiKey, secretHeaders = {}, sessionId) {
+		const config = llmApiConfigOf(profile, apiKey, secretHeaders, sessionId);
+		const instance = {
+			apiKey,
+			llm: createLLM(config, this.createOptions()),
+			config,
+			declared: new Set((config.models ?? []).map((entry) => entry.id))
+		};
+		this.instances.set(profile, instance);
+		return instance;
+	}
+	/** The library options every instance of this runtime is built with. */
+	createOptions() {
+		return this.options.fetch === void 0 ? {} : { fetch: this.options.fetch };
 	}
 };
 //#endregion
@@ -4871,215 +4803,183 @@ var OwcProfilesAdapter = class extends LlmAdapter {
 * draft, so the answer is advisory: nothing is stored and nothing is
 * registered — the profile a user saves decides what a route serves.
 *
-* The listing is protocol-aware, mirroring the harness's own discovery seam:
-* OpenAI-compatible endpoints list at `{baseURL}/models` with a bearer token,
-* while an Anthropic Messages endpoint lists at `{root}/v1/models` with
-* `x-api-key` and `anthropic-version`. The request is bounded because the
-* endpoint is whatever URL the user typed, and an oversized or unreadable reply
-* is reported as a discovery failure rather than as a JSON or header TypeError
-* from deeper in the runtime.
+* The listing itself belongs to `@snnh/llm-api`, which is protocol-aware in the
+* same way the harness's own discovery seam is: an OpenAI-compatible endpoint
+* lists at `{baseUrl}/models` with a bearer token, an Anthropic Messages
+* endpoint at `{baseUrl}/models` with `x-api-key` and `anthropic-version`. The
+* draft is therefore built into a throwaway library configuration and asked,
+* rather than hand-rolled here — a second copy of that logic is a second place
+* for a dialect to be wrong.
 *
 * @module dsh-llm-service-lite/discovery
 */
-/** How long an endpoint interrogation may take before it is abandoned. */
-const DISCOVERY_TIMEOUT_MS = 1e4;
-/** Largest listing body accepted from an endpoint the caller typed. */
-const DISCOVERY_MAX_RESPONSE_BYTES = 4194304;
-/** Stable API version required by Anthropic's model-listing endpoint. */
-const ANTHROPIC_VERSION = "2023-06-01";
-/** Largest page accepted by Anthropic's public listing; discovery reads one page. */
-const ANTHROPIC_MODEL_LIMIT = 1e3;
-/**
-* Wire protocols whose model listing this module can read. The vocabulary is
-* this adapter's own `interfaceType`, so a caller that names a protocol is not
-* left guessing how the plugin spells it.
-*/
-const LISTABLE_INTERFACE_TYPES = [
-	"openai-chat-completions",
-	"anthropic-messages",
-	"openai-responses"
-];
-/**
-* The URL one protocol lists its models at.
-*
-* The base is treated as a prefix rather than a URL to resolve against, so a
-* deployment path such as `https://gateway.example/openai/v1` keeps its
-* segments. Anthropic publishes both `{root}/v1` and `{root}` spellings of its
-* base, so one trailing `/v1` is folded into the listing path. Only the
-* listing URL normalizes that segment; model requests receive the configured
-* `baseURL` unchanged.
-* @param baseURL - the route's endpoint.
-* @param interfaceType - protocol the endpoint speaks.
-* @returns the listing URL.
-*/
-function listingUrl(baseURL, interfaceType) {
-	const base = baseURL.replace(/\/+$/u, "");
-	if (interfaceType !== "anthropic-messages") return `${base}/models`;
-	return `${base.endsWith("/v1") ? base.slice(0, -3) : base}/v1/models?limit=${String(ANTHROPIC_MODEL_LIMIT)}`;
+/** Provider id the throwaway configuration uses; it never reaches a stored route. */
+const DRAFT_PROVIDER = "discovery-draft";
+/** Model id the throwaway configuration resolves the provider through. */
+const DRAFT_MODEL = "discovery-draft";
+/** The served protocol a draft names, refusing one this plugin does not carry. */
+function interfaceTypeOf(api) {
+	if (api === void 0) return "openai-chat-completions";
+	const served = INTERFACE_TYPES.find((type) => type === api);
+	if (served === void 0) throw new LlmError(`llm-service-lite: model discovery was asked for protocol "${api}", which is not one of ${INTERFACE_TYPES.join(", ")}`, "INVALID_CONFIG");
+	return served;
 }
 /**
-* Headers for one listing request: the route's own configured headers first,
-* then the protocol's credential spelling, then the harness attribution. A
-* configured header can authenticate or route the request when the profile
-* names no key; attribution is written last so a configured map cannot drop it.
-* @param interfaceType - protocol the endpoint speaks.
-* @param apiKey - resolved credential, when one exists.
-* @param configured - static headers configured on the route.
-* @returns the request headers.
-*/
-function listingHeaders(interfaceType, apiKey, configured) {
-	const headers = new Headers(configured === void 0 ? void 0 : Object.entries(configured));
-	headers.set("accept", "application/json");
-	if (interfaceType === "anthropic-messages") {
-		headers.set("anthropic-version", ANTHROPIC_VERSION);
-		if (apiKey !== void 0 && apiKey.length > 0) headers.set("x-api-key", apiKey);
-	} else if (apiKey !== void 0 && apiKey.length > 0) headers.set("authorization", `Bearer ${apiKey}`);
-	for (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value);
-	return headers;
-}
-/** The refusal for a listing body that outgrows the ceiling. */
-function oversizedBody(url) {
-	return new LlmError(`llm-service-lite: ${url} answered with more than ${String(DISCOVERY_MAX_RESPONSE_BYTES)} bytes`, "DISCOVERY_FAILED");
-}
-/**
-* Read one listing body under the byte ceiling.
+* Ask one endpoint which models it serves.
 *
-* The caller-supplied endpoint decides how much it sends, so the bound holds on
-* the bytes actually read rather than on the length the server claims: a
-* declared length is checked first (an honest server is turned away without
-* transferring anything), then the running total enforces the same ceiling for
-* a server that under-declares or streams.
-* @param response - the listing response.
-* @param url - the listing URL, for diagnostics.
-* @returns the decoded body.
-* @throws LlmError `DISCOVERY_FAILED` when the body exceeds the ceiling.
-*/
-async function readListingBody(response, url) {
-	const declared = Number(response.headers.get("content-length") ?? NaN);
-	if (Number.isFinite(declared) && declared > 4194304) {
-		await response.body?.cancel().catch(() => {});
-		throw oversizedBody(url);
-	}
-	if (response.body === null) return "";
-	const reader = response.body.getReader();
-	const decoder = new TextDecoder();
-	let text = "";
-	let total = 0;
-	for (;;) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		total += value.byteLength;
-		if (total > 4194304) {
-			await reader.cancel().catch(() => {});
-			throw oversizedBody(url);
-		}
-		text += decoder.decode(value, { stream: true });
-	}
-	return text + decoder.decode();
-}
-/**
-* Interrogate an endpoint for the models it serves.
-*
-* Both published OpenAI-compatible listing shapes are accepted: the standard
-* `data` array and the enriched `models` map some gateways return. An
-* Anthropic Messages endpoint is read through its native listing shape, which
-* is a `data` array with a `display_name` field. Every field except the id is
-* optional, because a gateway that lists only ids is answering the question.
-*
-* @param baseURL - the route's endpoint.
-* @param apiKey - resolved credential, when the route authenticates.
-* @param signal - caller cancellation, fused with the interrogation timeout.
-* @param options - protocol and configured headers the route states.
-* @returns discovered models, in the order the endpoint listed them.
-* @throws LlmError `INVALID_CONFIG` for a protocol no listing can be read for,
-*   `ABORTED` when the caller cancels, `INVALID_REQUEST` when the endpoint
-*   answers with an error status, and `DISCOVERY_FAILED` when it cannot be
-*   reached or answers with an unreadable or oversized body.
+* @param baseURL - endpoint the draft names.
+* @param apiKey - one-shot credential the draft was tried with, when any.
+* @param signal - caller cancellation.
+* @param options - protocol and static headers of the draft.
+* @returns the advertised models in endpoint order.
+* @throws LlmError when the endpoint answers with a failure or an unusable body.
 */
 async function discoverEndpointModels(baseURL, apiKey, signal, options = {}) {
-	const interfaceType = options.api ?? "openai-chat-completions";
-	if (!LISTABLE_INTERFACE_TYPES.includes(interfaceType)) throw new LlmError(`llm-service-lite: model discovery cannot read a "${interfaceType}" listing; it reads ${LISTABLE_INTERFACE_TYPES.join(", ")} — enter this provider's models by hand`, "INVALID_CONFIG");
-	const url = listingUrl(baseURL, interfaceType);
-	const timeout = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS);
-	const fused = signal === void 0 ? timeout : AbortSignal.any([signal, timeout]);
-	let response;
+	const interfaceType = interfaceTypeOf(options.api);
+	const libraryInterfaceType = LIBRARY_INTERFACE_TYPES[interfaceType];
+	// DSH-Android (patch 18): the draft carries the route's User-Agent token, a fresh session id (a
+	// listing belongs to no session) and its secret headers, like a model request.
+	const listingBaseHeaders = {
+		...attributionHeaders(),
+		...options.headers
+	};
+	const listingHeaders = options.route === void 0 ? listingBaseHeaders : routeHeaders(listingBaseHeaders, options.route, void 0, options.secretHeaders ?? {});
+	let llm;
 	try {
-		response = await fetch(url, {
-			method: "GET",
-			headers: listingHeaders(interfaceType, apiKey, options.headers),
-			signal: fused,
-			redirect: "error"
+		llm = createLLM({
+			version: 1,
+			providers: [{
+				id: DRAFT_PROVIDER,
+				interfaceType: libraryInterfaceType,
+				baseUrl: baseURL,
+				headers: listingHeaders,
+				...apiKey === void 0 || apiKey.length === 0 ? {} : { apiKey }
+			}],
+			families: [{ id: LLM_API_FAMILY }],
+			models: [{
+				id: DRAFT_MODEL,
+				provider: DRAFT_PROVIDER,
+				family: LLM_API_FAMILY
+			}]
 		});
 	} catch (error) {
-		if (signal?.aborted === true) throw new LlmError("llm-service-lite: model discovery aborted by caller", "ABORTED", { cause: error });
-		throw new LlmError(`llm-service-lite: could not reach ${url}`, "DISCOVERY_FAILED", { cause: error });
+		throw translateFailure(error, DRAFT_PROVIDER);
 	}
-	if (!response.ok) {
-		let text = "";
-		try {
-			text = await readListingBody(response, url);
-		} catch (error) {
-			if (signal?.aborted === true) throw new LlmError("llm-service-lite: model discovery aborted by caller", "ABORTED", { cause: error });
-		}
-		throw new LlmError(`llm-service-lite: model listing failed (${String(response.status)}): ${text.slice(0, 500)}`, "INVALID_REQUEST", { status: response.status });
-	}
-	let text;
 	try {
-		text = await readListingBody(response, url);
+		return (await raceAbort(llm.discover(DRAFT_PROVIDER), signal)).map((candidate) => ({
+			id: candidate.id,
+			...candidate.name === void 0 ? {} : { name: candidate.name },
+			...candidate.contextWindow === void 0 ? {} : { contextWindow: candidate.contextWindow },
+			...candidate.maxOutput === void 0 ? {} : { maxTokens: candidate.maxOutput }
+		}));
 	} catch (error) {
-		if (signal?.aborted === true) throw new LlmError("llm-service-lite: model discovery aborted by caller", "ABORTED", { cause: error });
-		if (error instanceof LlmError) throw error;
-		throw new LlmError(`llm-service-lite: could not read the model listing from ${url}`, "DISCOVERY_FAILED", { cause: error });
+		throw unreadableListing(translateFailure(error, DRAFT_PROVIDER));
 	}
-	let raw;
-	try {
-		raw = JSON.parse(text);
-	} catch (error) {
-		throw new LlmError(`llm-service-lite: ${url} did not answer with JSON`, "DISCOVERY_FAILED", { cause: error });
-	}
-	return parseListing(raw);
-}
-/** Every entry of either supported listing shape, in endpoint order. */
-function listingEntries(raw) {
-	const envelope = typeof raw === "object" && raw !== null ? raw : {};
-	if (Array.isArray(envelope.data)) return envelope.data.map((value) => [void 0, value]);
-	if (typeof envelope.models === "object" && envelope.models !== null && !Array.isArray(envelope.models)) return Object.entries(envelope.models);
-	return [];
-}
-/** The first non-empty string among the candidates. */
-function firstString(...candidates) {
-	for (const candidate of candidates) if (typeof candidate === "string" && candidate.length > 0) return candidate;
-}
-/** The first candidate that is a positive safe integer. */
-function firstPositiveInteger(...candidates) {
-	for (const candidate of candidates) if (typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate > 0) return candidate;
 }
 /**
-* Read either listing shape into discovered models, dropping unusable entries
-* and repeated ids while preserving endpoint order.
-* @param raw - the decoded listing.
-* @returns the discovered models.
+* Codes that mean the endpoint answered with something unreadable rather than
+* with a refusal the operator can act on.
+*
+* The library reports an unparseable body as `TRANSPORT` and an unreachable
+* endpoint the same way, while the harness names this operation's own failure
+* `DISCOVERY_FAILED`; keeping the specific code is what lets a settings surface
+* say "the endpoint could not be read" instead of "the transport failed".
+* A failure that carries a status is the endpoint's own answer and keeps the
+* code it earned.
 */
-function parseListing(raw) {
-	const models = [];
-	const seen = /* @__PURE__ */ new Set();
-	for (const [key, value] of listingEntries(raw)) {
-		if (typeof value !== "object" || value === null) continue;
-		const entry = value;
-		const id = firstString(entry.id, entry.model) ?? (key === "" ? void 0 : key);
-		if (id === void 0 || seen.has(id)) continue;
-		seen.add(id);
-		const name = firstString(entry.name, entry.display_name, entry.displayName);
-		const contextWindow = firstPositiveInteger(entry.context_length, entry.context_window, entry.contextWindow, entry.max_input_tokens);
-		const maxTokens = firstPositiveInteger(entry.max_tokens, entry.max_output_tokens, entry.maxTokens, entry.maxOutputTokens);
-		models.push({
-			id,
-			...name === void 0 ? {} : { name },
-			...contextWindow === void 0 ? {} : { contextWindow },
-			...maxTokens === void 0 ? {} : { maxTokens }
+const UNREADABLE_LISTING = [
+	"TRANSPORT",
+	"UNKNOWN",
+	"INVALID_REQUEST"
+];
+/**
+* Restate an unreadable listing as the harness's discovery failure.
+* @param failure - the translated failure.
+* @returns the failure, or its `DISCOVERY_FAILED` restatement.
+*/
+function unreadableListing(failure) {
+	if (failure.failure.status !== void 0) return failure;
+	if (!UNREADABLE_LISTING.includes(failure.code)) return failure;
+	return new LlmError(`llm-service-lite: the model listing could not be read: ${failure.message}`, "DISCOVERY_FAILED", { cause: failure });
+}
+/** How long one interrogation may take before the caller is told it timed out. */
+const DISCOVERY_TIMEOUT_MS = 15e3;
+/**
+* Settle one library promise, or fail as soon as the caller cancels or the
+* interrogation runs past its ceiling.
+*
+* The library's discovery call takes no signal, so cancellation is observed
+* here: the caller's turn must not wait on an endpoint it already abandoned,
+* and an endpoint that never answers is given up on instead of holding the
+* caller forever. The underlying request still settles in the background and
+* its outcome is observed rather than left as an unhandled rejection.
+*
+* @param work - the library call.
+* @param signal - caller cancellation.
+* @returns the call's result.
+* @throws LlmError `ABORTED` when the caller cancelled first, `TIMEOUT` when the ceiling passed.
+*/
+function raceAbort(work, signal) {
+	return new Promise((resolve, reject) => {
+		let settled = false;
+		let timer;
+		const finish = (settle) => {
+			if (settled) return;
+			settled = true;
+			if (timer !== void 0) clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			settle();
+		};
+		const onAbort = () => {
+			finish(() => {
+				reject(new LlmError("llm-service-lite: model discovery was cancelled", "ABORTED"));
+			});
+		};
+		if (signal?.aborted === true) onAbort();
+		else {
+			signal?.addEventListener("abort", onAbort, { once: true });
+			timer = setTimeout(() => {
+				finish(() => {
+					reject(new LlmError(`llm-service-lite: model discovery timed out after ${String(DISCOVERY_TIMEOUT_MS)} ms`, "TIMEOUT"));
+				});
+			}, DISCOVERY_TIMEOUT_MS);
+			timer.unref();
+		}
+		work.then((value) => {
+			finish(() => {
+				resolve(value);
+			});
+		}, (error) => {
+			finish(() => {
+				reject(error);
+			});
 		});
+	});
+}
+/** One endpoint spelled the way a comparison wants it: parsed and unslashed. */
+function endpointKey(value) {
+	const trimmed = value.trim();
+	const parse = (text) => text.endsWith("/") ? text.slice(0, -1) : text;
+	try {
+		return parse(new URL(trimmed).href);
+	} catch (_invalidUrl) {
+		return parse(trimmed);
 	}
-	return models;
+}
+/**
+* Whether two endpoint spellings name the same address.
+*
+* This is what decides whose facts a discovery draft may use. A configuration
+* surface interrogates the endpoint the user is editing, which may be a host
+* this deployment never described; the route's stored headers and its
+* credential belong to the endpoint the route *declares*, and sending them
+* elsewhere would let an edit redirect a secret the route never vouched for.
+* @param left - one endpoint, as a profile or a draft spells it.
+* @param right - the other endpoint.
+* @returns true when both name the same endpoint.
+*/
+function sameEndpoint(left, right) {
+	return endpointKey(left) === endpointKey(right);
 }
 //#endregion
 //#region lib/types/limiter.js
@@ -5213,6 +5113,12 @@ var ConcurrencyLimiter = class {
 * harness seam, so a deployment configures providers once, in one place, and a
 * gateway reaches the same code path as a first-party endpoint.
 *
+* The protocol wires themselves are not implemented here: they come from
+* `@snnh/llm-api`, which owns request bodies, authentication, retries, SSE
+* framing, error classification, and model listing. This plugin resolves the
+* profiles, registers the routes, and carries the harness seam across to that
+* library.
+*
 * The package is also its own bundle: `cordis.patch.yml` inserts the plugin row
 * below, so installing it into a profile mounts it without a hand-written
 * entry. A composition that mounts the row itself — as this example does —
@@ -5255,6 +5161,29 @@ const name = "llm-service-lite";
 /** The LLM service this plugin registers provider routes on. */
 const inject = ["llm"];
 const NS = "llm-service-lite";
+/**
+* The context service other plugins read prefix reuse through. One ledger
+* describes the whole process: route names are unique on the harness registry,
+* so a row is never ambiguous no matter which instance mounted the route.
+*
+* It is provided once, by the first instance that mounts; a second instance
+* borrows that ledger, and the service's lifetime is the provider's fiber, so
+* destroying the first instance withdraws the service even while the second
+* still records into its ledger.
+*/
+const REUSE_SERVICE = "llmServiceLiteReuse";
+/**
+* This context's reuse ledger, providing it when no other instance already has.
+* @param ctx - the plugin lifetime that provides or borrows the service.
+* @returns the ledger every route of this process records into.
+*/
+function reuseLedgerOf(ctx) {
+	const provided = ctx.get(REUSE_SERVICE);
+	if (provided !== void 0) return provided;
+	const ledger = new PrefixReuseLedger();
+	ctx.provide(REUSE_SERVICE, ledger);
+	return ledger;
+}
 /**
 * Register every configured provider profile as a route on the LLM service.
 * @param ctx - plugin lifetime with the LLM registry injected.
@@ -5304,15 +5233,16 @@ function apply(ctx, config) {
 	* fire the same event) cannot re-enter the reconcile in a loop.
 	*/
 	const claimSignature = (claims) => [...claims].map(([provider, owner]) => `${provider}\u0000${owner}`).sort().join("");
-	ctx.on("internal/config", function(_raw, next) {
+	ctx.on("internal/config", (fiber, next) => {
 		const raw = next();
-		if (this !== ctx.fiber) return raw;
+		if (fiber !== ctx.fiber) return raw;
 		const candidate = Config(raw);
-		const previousProviders = structuredClone(config.providers.get());
-		assertServiceable({ providers: structuredClone(candidate.providers.get()) }, { providers: previousProviders });
+		const previousProviders = config.providers.get();
+		const candidateProviders = candidate.providers.get();
+		assertServiceable({ providers: candidateProviders }, { providers: previousProviders });
 		const claims = foreignClaims();
 		const existing = new Set(Object.keys(previousProviders));
-		for (const provider of Object.keys(structuredClone(candidate.providers.get()))) {
+		for (const provider of Object.keys(candidateProviders)) {
 			if (existing.has(provider)) continue;
 			const owner = claims.get(provider);
 			if (owner !== void 0) throw new Error(`llm-service-lite: provider route "${provider}" is already declared by ${owner}; choose a different route name`);
@@ -5324,15 +5254,37 @@ function apply(ctx, config) {
 	* is deliberately unauthenticated — some gateways in front of a local model
 	* want no key — while a named reference that resolves to nothing fails the
 	* request, because silently sending it unauthenticated would bill or blame
-	* the wrong tenant.
+	* the wrong tenant. An inline `apiKey` is judged by the same rule as a
+	* resolved one: a blank value would send the request unauthenticated, and a
+	* padded or non-header value is refused with the setting named, never the
+	* value.
 	*/
 	const resolveApiKey = async (profile) => {
 		const ref = profile.apiKeyEnv;
-		if (ref === void 0) return profile.apiKey;
+		if (ref === void 0) {
+			if (profile.apiKey === void 0) return void 0;
+			const checked = normalizeApiKey(profile.apiKey);
+			if (checked.ok) return checked.value;
+			throw new LlmError(checked.reason === "empty" ? `llm-service-lite: provider route "${profile.provider}" sets a blank inline apiKey; set providers.${profile.provider}.apiKey to the raw key or replace it with apiKeyEnv` : `llm-service-lite: provider route "${profile.provider}" sets an inline apiKey with characters no HTTP header can carry; set providers.${profile.provider}.apiKey to the raw key alone`, "INVALID_CREDENTIAL");
+		}
 		const credentials = ctx.get("credentials");
 		const hit = credentials !== void 0 ? (await credentials.resolve(ref))?.value : launchEnvironmentOf(ctx).get(ref)?.value;
 		if (hit !== void 0 && hit.length > 0) return assertUsableApiKey(hit, name, ref);
 		throw new LlmError(`llm-service-lite: no credential for provider route "${profile.provider}"; its profile resolves ${ref}, which is not set — store ${ref} through the credentials service or export it`, "MISSING_CREDENTIAL");
+	};
+	/**
+	* DSH-Android (patch 18). A route's secret headers (`headerEnv`), resolved like its key; a
+	* named reference that resolves to nothing fails the request rather than sending it without.
+	*/
+	const resolveHeaders = async (profile) => {
+		const out = {};
+		for (const [header, ref] of Object.entries(profile.headerEnv ?? {})) {
+			const credentials = ctx.get("credentials");
+			const hit = credentials !== void 0 ? (await credentials.resolve(ref))?.value : launchEnvironmentOf(ctx).get(ref)?.value;
+			if (hit === void 0 || hit.length === 0) throw new LlmError(`llm-service-lite: no value for header "${header}" of provider route "${profile.provider}"; its profile resolves ${ref}, which is not set`, "MISSING_CREDENTIAL");
+			out[header] = hit;
+		}
+		return out;
 	};
 	/**
 	* One admission limiter per route. The limiter is re-tuned in place rather
@@ -5341,8 +5293,7 @@ function apply(ctx, config) {
 	* and new ceilings admit at the same time.
 	*/
 	const limiters = /* @__PURE__ */ new Map();
-	const limiterFor = (provider) => {
-		const maxConcurrent = profiles().get(provider)?.maxConcurrent ?? 1;
+	const limiterFor = (provider, maxConcurrent) => {
 		const current = limiters.get(provider);
 		if (current !== void 0) {
 			current.setMaxConcurrent(maxConcurrent);
@@ -5352,11 +5303,15 @@ function apply(ctx, config) {
 		limiters.set(provider, limiter);
 		return limiter;
 	};
+	const runtime = new LlmApiRuntime();
 	const adapter = new OwcProfilesAdapter({
 		profiles,
 		limiter: limiterFor,
 		resolveApiKey,
-		resolveAttachments: () => ctx.get("attachments")
+		resolveHeaders,
+		reuse: reuseLedgerOf(ctx),
+		resolveAttachments: () => ctx.get("attachments"),
+		runtime
 	});
 	let directory;
 	let registeredDirectory;
@@ -5410,24 +5365,51 @@ function apply(ctx, config) {
 		else directory.replace(entries);
 		registeredDirectory = entries;
 	};
-	ctx.llm.registerModelDefaults?.(settingsNs, (request) => Promise.resolve(request.models.flatMap((id) => {
+	const disposeDefaults = ctx.llm.registerModelDefaults?.(settingsNs, (request) => Promise.resolve(request.models.flatMap((id) => {
 		const declared = declaredDefaultsOf(id, request.api);
 		return declared === void 0 ? [] : [declared];
 	})));
-	ctx.llm.registerModelDiscovery(settingsNs, (request, signal) => {
+	if (disposeDefaults !== void 0) ctx.effect(() => disposeDefaults);
+	ctx.llm.registerModelDiscovery(settingsNs, async (request, signal) => {
 		const stored = request.provider === void 0 ? void 0 : profiles().get(request.provider);
 		const baseURL = request.baseURL ?? stored?.baseURL;
 		if (baseURL === void 0) throw new LlmError("llm-service-lite: model discovery needs a baseURL", "INVALID_CONFIG");
+		const sameRoute = stored !== void 0 && (request.baseURL === void 0 || sameEndpoint(request.baseURL, stored.baseURL));
 		const api = request.api ?? stored?.interfaceType;
 		const options = {
 			...api === void 0 ? {} : { api },
-			...stored === void 0 ? {} : { headers: stored.headers }
+			...stored === void 0 || !sameRoute ? {} : { headers: stored.headers }
 		};
-		const discover = (apiKey) => discoverEndpointModels(baseURL, apiKey, signal, options);
+		// DSH-Android (patch 18): the listing carries the route's secret headers, User-Agent token and a
+		// fresh session id, but only when the draft still names the stored route's own endpoint.
+		const route = stored === void 0 || !sameRoute ? void 0 : {
+			provider: stored.provider,
+			headers: stored.headers,
+			...stored.userAgent === void 0 ? {} : { userAgent: stored.userAgent },
+			...stored.sessionHeader === void 0 ? {} : { sessionHeader: stored.sessionHeader }
+		};
+		const discover = (apiKey) => (stored === void 0 || route === void 0 ? Promise.resolve({}) : resolveHeaders(stored)).then((secret) => discoverEndpointModels(baseURL, apiKey, signal, {
+			...options,
+			...route === void 0 ? {} : { route, secretHeaders: secret }
+		}));
 		if (request.apiKey !== void 0) return discover(assertUsableApiKey(request.apiKey, name, "request.apiKey"));
-		if (stored === void 0) return discover(void 0);
+		if (stored === void 0 || !sameRoute) return discover(void 0);
 		return resolveApiKey(stored).then(discover);
 	});
+	/**
+	* Forget the admission limiter of a route the configuration dropped. The
+	* limiter of a route that still exists is never rebuilt — it carries the FIFO
+	* queue of requests already waiting — so only a route that is gone is
+	* released, and a route re-added later starts with an idle queue. A dropped
+	* route's limiter with a request still holding or waiting for a slot stays
+	* in place: deleting it would let a re-added route admit past the old one
+	* while that request still runs. It is released on a later topology change
+	* once idle.
+	*/
+	const pruneLimiters = () => {
+		const current = profiles();
+		for (const [provider, limiter] of [...limiters.entries()]) if (!current.has(provider) && limiter.running === 0 && limiter.queued === 0) limiters.delete(provider);
+	};
 	let registration;
 	let registeredFacts;
 	const ensureRegistration = (claims) => {
@@ -5477,6 +5459,7 @@ function apply(ctx, config) {
 			try {
 				reportCatalogDiagnostics();
 				reportConflicts(claims);
+				pruneLimiters();
 				ensureDirectory(claims);
 				ensureRegistration(claims);
 				return;
@@ -5526,4 +5509,4 @@ function apply(ctx, config) {
 	});
 }
 //#endregion
-export { ConcurrencyLimiter, Config, DISCOVERY_MAX_RESPONSE_BYTES, LISTABLE_INTERFACE_TYPES, OwcProfilesAdapter, apply, convertOfficialProvider, discoverEndpointModels, inject, modelOf, name, resolveProfiles };
+export { ConcurrencyLimiter, Config, LlmApiRuntime, MISSING_RESULT_TEXT, MODEL_NOT_AVAILABLE_CODE, OwcProfilesAdapter, PrefixReuseLedger, REPLAY_KIND, REPLAY_VERSION, REUSE_SERVICE, TRIMMED_TURN_TEXT, apply, assertUsableApiKey, chatRequestOf, classifyTransport, combineReasoning, convertOfficialProvider, describeTransportCause, discoverEndpointModels, inject, isModelUnavailable, llmApiConfigOf, modelOf, name, normalizeApiKey, notFoundMessage, prefixReuseOf, replayEntriesOf, replayEnvelope, resolveProfiles, routeHeaders, sameEndpoint, sessionToken, toMessages, tokenUsageOf, translateFailure, translateStream };

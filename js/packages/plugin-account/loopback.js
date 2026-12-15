@@ -109,7 +109,7 @@ function adoptCallbackResponse(res, render) {
  * (`{ kind: 'exact' | 'prefix', path, handler }`) and returns their disposer;
  * `listen()` binds 127.0.0.1 on an OS-assigned port once and resolves the origin.
  */
-export function createLoopbackServer({ locale, scheme, appPackage, onComplete, log }) {
+export function createLoopbackServer({ locale, scheme, appPackage, onComplete, log, dispatch }) {
   const exact = new Map()
   const prefixes = new Map()
   let server
@@ -127,15 +127,25 @@ export function createLoopbackServer({ locale, scheme, appPackage, onComplete, l
   const handle = async (req, res) => {
     let pathname
     try { pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname } catch { res.writeHead(400).end(); return }
-    if (pathname === COMPLETE_PATH && req.method === 'GET') {
-      const result = new URL(req.url, 'http://127.0.0.1').searchParams.get('result') ?? 'ok'
-      const page = completionPage({ result, locale: locale(), link: appLink(scheme, appPackage, result) })
-      res.writeHead(200, page.headers).end(page.html)
-      return
+    const isCallback = pathname === CALLBACK_PATH
+    // dsh 0.3.0's deepseek-account no longer registers on a webServer service: it listens to the
+    // `webserver/request` waterfall. Wrap the response so dsh's 302/200/204 answers become the
+    // local completion page, then let the waterfall run first; 0.2.2's registered routes stay the
+    // fallback (and the fallback also serves /oauth/complete).
+    const wrapped = isCallback ? adoptCallbackResponse(res, render) : res
+    const legacy = async () => {
+      if (pathname === COMPLETE_PATH && req.method === 'GET') {
+        const result = new URL(req.url, 'http://127.0.0.1').searchParams.get('result') ?? 'ok'
+        const page = completionPage({ result, locale: locale(), link: appLink(scheme, appPackage, result) })
+        res.writeHead(200, page.headers).end(page.html)
+        return
+      }
+      const r = route(pathname)
+      if (r === undefined) { res.writeHead(404, { 'cache-control': 'no-store' }).end(); return }
+      await r.handler(req, isCallback ? wrapped : res)
     }
-    const r = route(pathname)
-    if (r === undefined) { res.writeHead(404, { 'cache-control': 'no-store' }).end(); return }
-    await r.handler(req, pathname === CALLBACK_PATH ? adoptCallbackResponse(res, render) : res)
+    if (typeof dispatch === 'function') await dispatch(req, wrapped, legacy)
+    else await legacy()
   }
 
   return {

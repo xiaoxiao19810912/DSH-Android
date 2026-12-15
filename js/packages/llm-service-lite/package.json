@@ -1,7 +1,7 @@
 {
   "name": "@snnh/dsh-llm-service-lite",
-  "version": "0.2.1",
-  "description": "Community plugin for DeepSeek Harness: a lighter LLM service with self-contained provider profiles, a declared model catalog, and the chat-completions, Anthropic Messages, and OpenAI Responses wires on the harness LLM seam.",
+  "version": "0.5.1",
+  "description": "Community plugin for DeepSeek Harness: a lighter LLM service with self-contained provider profiles and a declared model catalog, serving the chat-completions, Anthropic Messages, OpenAI Responses, and Gemini generateContent wires through @snnh/llm-api on the harness LLM seam.",
   "type": "module",
   "sideEffects": false,
   "main": "lib/index.js",
@@ -24,18 +24,19 @@
     "url": "git+https://github.com/snnh/dsh-llm-service-lite.git"
   },
   "homepage": "https://github.com/snnh/dsh-llm-service-lite#readme",
-  "//vendored": "Vendored verbatim from npm @snnh/dsh-llm-service-lite@0.2.1 (gitHead 691f125641e1732417ef344ed640b6dae41d90df, tarball sha512-G+1/u+pb3k4HP0RjlCAG+L9hK2h8Us9n5QfmvGZKpL8QDaaoh6GSeqRefOL/nz8NrIuwA5Q+bSM6gJm4fIdClg==). Only lib/index.js (server side), LICENSE and locale are kept; the Web client (lib/client.js), types and the bundle patch are dropped: bundle-android mounts the row itself. Upstream's exact `@deepseek-ai/cosmokit` dependency is dropped with the client: lib/index.js does not import it. Upgrade: replace lib/index.js from a newer tarball and update this note.",
+  "//vendored": "Vendored from npm @snnh/dsh-llm-service-lite@0.5.1 (gitHead 2a804c199407830f5757facd5106bec8bb93a1a1, tarball sha512-cEfZR84nG9IX5NwS3z6FlWIKjzKdNslz7FEYYxSI5XRmaT0Bf4wJvkg8LK/i4Ab1H2Up0N9YhvHbkQ0YAXAGYg==). Only lib/index.js (server side), LICENSE and locale are kept (exports is trimmed to those runtime files; the upstream Web client/types/icon are intentionally not shipped); the Web client (lib/client.js), types, icon, README/CHANGELOG and the bundle patch are dropped: bundle-android mounts the row itself. Upstream now delegates all four protocol wires to @snnh/llm-api ^0.4.1, which the engine installs from its lock alongside this package. Local deltas vs. upstream (all in lib/index.js, each marked \"DSH-Android (patch NN)\"): peer ranges follow the pinned dsh 0.3.0-rc.2 line; @deepseek-ai/dsh-util-values range is ^0.3.0-rc.2 to match the engine lock; eventsource-parser is no longer a direct dependency (it comes with @snnh/llm-api). Upgrade: replace lib/index.js from a newer tarball, re-port the DSH-Android patches and update this note.",
   "engines": {
-    "node": "^22.19.0 || >=24.0.0"
+    "node": ">=24.0.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.5-alpha.1",
-    "@deepseek-ai/cordis-plugin-loader": "^1.0.6-alpha.1",
-    "@deepseek-ai/dsh-attachment": "^0.2.1-alpha.2",
-    "@deepseek-ai/dsh-credentials": "^0.2.1-alpha.2",
-    "@deepseek-ai/dsh-launch-environment": "^0.2.1-alpha.2",
-    "@deepseek-ai/dsh-llm": "^0.2.1-alpha.2",
-    "@deepseek-ai/dsh-timeout": "^0.2.1-alpha.2"
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/cordis-plugin-loader": "^1.2.0",
+    "@deepseek-ai/dsh-attachment": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-credentials": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-error": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-launch-environment": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-timeout": "^0.3.0-rc.2"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis-plugin-loader": {
@@ -43,8 +44,8 @@
     }
   },
   "dependencies": {
-    "@deepseek-ai/dsh-util-values": "^0.2.1-rc.2",
-    "@deepseek-ai/schemastery": "^3.18.5",
-    "eventsource-parser": "^3.1.0"
+    "@deepseek-ai/dsh-util-values": "^0.3.0-rc.2",
+    "@deepseek-ai/schemastery": "~3.20.0",
+    "@snnh/llm-api": "^0.4.1"
   }
 }

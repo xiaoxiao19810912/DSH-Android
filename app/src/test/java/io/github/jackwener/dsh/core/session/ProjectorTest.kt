@@ -78,6 +78,19 @@ class ProjectorTest {
         assertNull(Projector.conversation(events.take(0), running = false).cwd)
     }
 
+    @Test fun `dsh 0-3 workspace-root change shows the new folder and old logs still project`() {
+        val newLog = listOf(
+            ev(0, "workspace-root/change", """{"cwd":"/data/home/blog"}"""),
+            ev(1, "turn/start", """{"turn":1}"""),
+            ev(2, "user/message", """{"source":{"kind":"working-directory"},"content":[{"type":"text","text":"The working directory changed from …"}]}"""),
+        )
+        val conv = Projector.conversation(newLog, running = true)
+        assertEquals("/data/home/blog", conv.cwd)
+        assertEquals(WORKDIR_CHANGE, conv.turns.single().blocks.filterIsInstance<Block.Notice>().single().kind)
+        val oldLog = listOf(ev(0, "working-directory/change", """{"cwd":"/data/home/old"}"""))
+        assertEquals("/data/home/old", Projector.conversation(oldLog, running = false).cwd)
+    }
+
     @Test fun `app prompt is not shown as a user message`() {
         val events = listOf(
             ev(0, "turn/start", """{"turn":1}"""),

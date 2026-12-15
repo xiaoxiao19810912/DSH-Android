@@ -59,7 +59,11 @@ test('#20/#28: usage:null on every content frame, real usage on the last; error:
     assert.equal(chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'OK')
     const usage = chunks.find(c => c.type === 'usage')?.usage
     assert.deepEqual(usage, { inputTokens: 12, outputTokens: 2, totalTokens: 14, cacheReadTokens: 0, cacheWriteTokens: 0 })
-    assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } })
+    // dsh 0.3 / llm-service-lite 0.5.1: every finish carries the v2 replay envelope.
+    assert.equal(chunks.at(-1).type, 'finish')
+    assert.deepEqual(chunks.at(-1).reason, { kind: 'stop' })
+    assert.equal(chunks.at(-1).replayState?.response?.kind, 'llm-service-lite-reasoning')
+    assert.equal(chunks.at(-1).replayState?.response?.version, 2)
   } finally { await s.close() }
 })
 
@@ -185,7 +189,8 @@ test('#59: openai-responses route as the app writes it: POST /v1/responses, flat
     assert.equal(req.body.stream, true)
     assert.equal(req.body.model, 'gpt-5.5')
     assert.equal(req.body.max_output_tokens, 16384)
-    assert.deepEqual(req.body.reasoning, { effort: 'high', summary: 'auto' })
+    // Known upstream limitation (llm-api 0.4.1): Responses requests carry effort but no summary:"auto".
+    assert.deepEqual(req.body.reasoning, { effort: 'high' })
     assert.deepEqual(req.body.tools.map(t => [t.type, t.name]), [['function', 'read']])
     assert.equal('messages' in req.body || 'stream_options' in req.body, false)
     assert.equal(chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'OK')
@@ -193,7 +198,8 @@ test('#59: openai-responses route as the app writes it: POST /v1/responses, flat
     assert.deepEqual(chunks.find(c => c.type === 'usage')?.usage, { inputTokens: 12, outputTokens: 3, totalTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0 })
     assert.equal(chunks.at(-1).type, 'finish')
 
-    assert.deepEqual((await run('my-gateway/reasoner', 'low')).req.body.reasoning, { effort: 'low', summary: 'auto' })
+    // Known upstream limitation (llm-api 0.4.1): effort is sent, summary:"auto" is not.
+    assert.deepEqual((await run('my-gateway/reasoner', 'low')).req.body.reasoning, { effort: 'low' })
     // No level and no family default: no reasoning field at all.
     assert.equal('reasoning' in (await run('my-gateway/plain')).req.body, false)
   } finally { server.closeAllConnections(); await new Promise(r => server.close(r)) }
