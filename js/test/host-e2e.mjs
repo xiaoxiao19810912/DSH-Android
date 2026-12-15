@@ -572,6 +572,9 @@ if (!PHASES.has('E')) {
   mkdirSync(home, { recursive: true })
   const env = baseEnv(dshHome, home)
   env.DEEPSEEK_API_KEY = readFileSync(keyFile, 'utf8').trim()
+  // Simulate Android's unset/UTC zone so android-env must apply DSH_ANDROID_TZ on every host;
+  // otherwise a host already in Asia/Shanghai skips the reassignment (and its log line).
+  env.TZ = 'UTC'
   env.DSH_ANDROID_TZ = 'Asia/Shanghai'
   env.DSH_ANDROID_LOCALE = 'zh-CN'
   env.DSH_BASH_SHELL = '/bin/sh' // the host has no /system/bin/sh (patch 04 picks it on android)

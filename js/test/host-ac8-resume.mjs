@@ -12,7 +12,7 @@ import { spawn, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, appendFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 // Repo root; toolchains/ (gitignored) holds build outputs and scratch dirs.
 const AGENT = fileURLToPath(new URL('../..', import.meta.url))
@@ -39,6 +39,10 @@ mkdirSync(home, { recursive: true }); mkdirSync(tmp, { recursive: true })
 const env = { PATH: process.env.PATH, LANG: 'C.UTF-8', DSH_HOME: dshHome, HOME: home, TMPDIR: tmp, SHELL: '/bin/sh',
   DSH_NATIVE_DIR: nativeDir, DSH_ANDROID_LOCALE: 'en-US', DSH_TELEMETRY_DISABLED: '1',
   DEEPSEEK_API_KEY: readFileSync(process.env.DSH_E2E_KEY_FILE || join(homedir(), '.config/dsh/deepseek_api_key'), 'utf8').trim() }
+// dsh 0.3 has no built-in android profile template (js patch 07 retired): the app's ensureCustomProfile
+// creates it on first boot. This host repro starts the engine directly, so do that one-time step here.
+const { ensureCustomProfile } = await import(pathToFileURL(join(engineDir, 'node_modules/@dsh-android/plugin-extensions/boot.js')).href)
+ensureCustomProfile({ DSH_HOME: dshHome })
 
 function peer(r, w, gen, onNote) {
   let buf = '', id = 0; const pending = new Map()

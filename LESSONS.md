@@ -18,6 +18,7 @@
 
 **升级 dsh 小版本不能只对照导出符号：`tools.schemas()`→`getAll()`、`webServer.register`→`webserver/request` waterfall、`working-directory/change`→`workspace-root/change`、`working_directory` 工具被删，都是 0.3 实测断层；每项都要有 0.3 stage 端到端测试或宿主 e2e，不能只靠模块级 fake。**
 - `0.3.0-rc.2` 升级（`3a05117`）：`plugin-extensions` 工具/MCP 列表因 `schemas()` 被删而为空；`plugin-account` loopback 因 `webServer` 改为 `webserver/request` waterfall 导致回调 404；App `Projection`/`SessionStore` 因事件改名丢失工作目录。分别由 `extensions.test.mjs`、`host-e2e` C/D、`ProjectorTest`/`working-directory-engine.test.mjs` 回归锁定；`host-e2e` F 的 deferred 示例改用仍存在的 `job_list`。
+- 07 profile 模板退役后，任何**直接 spawn `dsh --profile android`** 的宿主脚本/工具必须先调用 `ensureCustomProfile`（App 入口 `main.mjs` 会自动做）：`host-ac8-resume.mjs` 因绕过入口在 0.3 报 `profile "android" does not exist`，补 bootstrap 后真实 key AC8 通过；phase E 原来假设 `android-env` 必打时区日志，在已是 Asia/Shanghai 的宿主会误报，现固定以 `TZ=UTC` 启动模拟 Android 环境。
 - Seen 1× (2026-12-15, dsh 0.3.0-rc.2 升级).
 
 **协议线迁入新依赖（`@snnh/llm-api`）后，旧 adapter 补丁不能按旧行号机械迁移：必须对真实 fixture 逐项核对线级行为；未上游化部分用单个 vendored 补丁显式登记（manifest + UPSTREAM），并以 `gateway-replay` 全量作门槛。**
