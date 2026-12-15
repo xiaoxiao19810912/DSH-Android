@@ -1,0 +1,143 @@
+name: native-node
+
+# Builds libnode.so + JNI/addons for Android arm64 on a Linux aarch64 runner and packages the
+# prebuilt native tarball consumed by native/prebuilt.sh fetch. This job is heavy: native/README.md
+# notes a full libnode build takes several hours on a 12-core arm64 host. Prefer a larger arm64
+# runner or a self-hosted Linux arm64 runner if the standard hosted runner runs out of time/disk.
+#
+# Trigger:
+#   - push touching native/** or this workflow (e.g. the upgrade branch on a fork)
+#   - workflow_dispatch (set publish=true to create the prebuilt release on the current repo)
+# Publish target is always the repository running this workflow ($GITHUB_REPOSITORY), never a
+# hard-coded upstream, so a fork can produce and host its own native-node24.22.3-* prebuilt.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Create the prebuilt GitHub release on this repository'
+        type: boolean
+        default: false
+      jobs:
+        description: 'Parallel ninja jobs (default 4; raise on a larger runner)'
+        type: string
+        default: '4'
+  push:
+    branches:
+      - upgrade/dsh-0.3.0-rc.2
+    paths:
+      - 'native/**'
+      - '.github/workflows/native-node.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: native-node-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native:
+    # Public repositories can use GitHub-hosted arm64 runners. For larger/self-hosted runners,
+    # change this label to the runner's label(s).
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    env:
+      WORK: ${{ github.workspace }}/toolchains
+      NDK: ${{ runner.temp }}/android-ndk-r29
+      JOBS: ${{ github.event.inputs.jobs || '4' }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show runner and free disk space
+        run: |
+          uname -a
+          nproc
+          free -h
+          df -h /
+          # The arm64 image carries SDKs we do not use; free what we safely can before the Node build.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/share/dotnet \
+            /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          df -h /
+
+      - name: Install host toolchain (clang 19, lld, ninja, xz, ...)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release \
+            python3 ninja-build xz-utils patch git unzip ccache
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 19
+          sudo apt-get install -y --no-install-recommends lld-19
+          # native/build.sh expects unversioned names on PATH: clang, clang++, ld.lld, llvm-*
+          mkdir -p "$HOME/bin"
+          for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-readelf llvm-strip llvm-objcopy llvm-ranlib; do
+            if [ -x "/usr/lib/llvm-19/bin/$tool" ]; then
+              ln -sf "/usr/lib/llvm-19/bin/$tool" "$HOME/bin/$tool"
+            fi
+          done
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/bin:$PATH"
+          clang --version
+          ld.lld --version
+          llvm-readelf --version | head -1
+          ninja --version
+
+      - name: Download Android NDK r29
+        run: |
+          curl -fL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/ndk-r29.zip" \
+            https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk-r29.zip" -d "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/ndk-r29.zip"
+          test -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          echo "NDK=$NDK"
+
+      - name: Carry over pinned librg.so from the existing 24.22.1 prebuilt
+        run: |
+          # librg.so is an upstream aarch64 ripgrep binary, not built by native/build.sh; the old
+          # prebuilt release is its source. Place it where native/prebuilt.sh package expects it.
+          mkdir -p "$WORK/out/jniLibs/arm64-v8a" "$RUNNER_TEMP/old-native"
+          gh release download native-node24.22.1-c5b68634a6 \
+            --repo jackwener/DSH-Android \
+            --pattern '*.tar.gz' --dir "$RUNNER_TEMP/old-native"
+          tar -C "$RUNNER_TEMP/old-native" -xzf "$RUNNER_TEMP/old-native/native-node24.22.1-c5b68634a6.tar.gz"
+          cp "$RUNNER_TEMP/old-native/arm64-v8a/librg.so" "$WORK/out/jniLibs/arm64-v8a/librg.so"
+          ls -lh "$WORK/out/jniLibs/arm64-v8a/librg.so"
+
+      - name: Build native (native/build.sh)
+        run: |
+          test -f "$WORK/out/jniLibs/arm64-v8a/librg.so"
+          bash native/build.sh
+          df -h /
+
+      - name: Package prebuilt tarball and record key
+        id: package
+        run: |
+          TAG="$(bash native/prebuilt.sh key)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          TARBALL="$(bash native/prebuilt.sh package)"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+          ls -lh "$TARBALL" "$WORK/out/arm64-v8a/"*
+          (cd "$(dirname "$TARBALL")" && sha256sum "$(basename "$TARBALL")" | tee "$TARBALL.sha256")
+
+      - name: Upload prebuilt tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.tag }}
+          path: |
+            ${{ steps.package.outputs.tarball }}
+            ${{ steps.package.outputs.tarball }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish prebuilt release on this repository
+        if: github.event_name == 'push' || inputs.publish
+        env:
+          TAG: ${{ steps.package.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "release $TAG already exists on $GH_REPO; keeping it (artifact still uploaded)"
+          else
+            bash native/prebuilt.sh publish
+          fi

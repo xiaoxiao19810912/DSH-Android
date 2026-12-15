@@ -28,6 +28,16 @@ native/prebuilt.sh publish    # package $OUT (+ librg.so from $JNI_DIR) and crea
 If `fetch` finds no release for the current key, the inputs changed: run `native/build.sh`, then `publish`. The
 release also carries the unstripped `libnode.so` for symbolizing tombstones.
 
+### CI build (Linux aarch64)
+
+`.github/workflows/native-node.yml` runs `native/build.sh` on a GitHub-hosted `ubuntu-24.04-arm` runner (public
+repositories), or change `runs-on` to a larger/self-hosted Linux arm64 runner when the standard runner is too small or
+slow for the full libnode build. It installs clang-19/lld from `apt.llvm.org`, downloads NDK r29, carries `librg.so`
+over from the existing `native-node24.22.1-*` prebuilt, then packages and uploads the tarball as an Actions artifact.
+A push to `upgrade/dsh-0.3.0-rc.2` touching `native/**` (or manual `workflow_dispatch` with `publish=true`) also creates
+the `native-node24.22.3-*` pre-release **on the repository running the workflow** (use a fork if you cannot publish
+upstream). Locally, fetch it from that repository with `GH_REPO=<owner>/<repo> native/prebuilt.sh fetch`.
+
 Defaults: `WORK=<repo>/../toolchains` (the directory next to the checkout), `OUT=$WORK/out/arm64-v8a`,
 `JNI_DIR=$WORK/out/jniLibs`, `GH_REPO=jackwener/DSH-Android`. Gradle reads jniLibs from `-Pdsh.nativeOut`
 (default `<repo>/toolchains/out/jniLibs`), so either make `<repo>/toolchains` a symlink to `$WORK` (it is gitignored) or
