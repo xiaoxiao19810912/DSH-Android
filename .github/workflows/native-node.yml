@@ -43,7 +43,6 @@ jobs:
     timeout-minutes: 350
     env:
       WORK: ${{ github.workspace }}/toolchains
-      NDK: ${{ runner.temp }}/android-ndk-r29
       JOBS: ${{ github.event.inputs.jobs || '4' }}
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
@@ -89,8 +88,9 @@ jobs:
             https://dl.google.com/android/repository/android-ndk-r29-linux.zip
           unzip -q "$RUNNER_TEMP/ndk-r29.zip" -d "$RUNNER_TEMP"
           rm -f "$RUNNER_TEMP/ndk-r29.zip"
-          test -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
-          echo "NDK=$NDK"
+          test -d "$RUNNER_TEMP/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          echo "NDK=$RUNNER_TEMP/android-ndk-r29" >> "$GITHUB_ENV"
+          echo "NDK=$RUNNER_TEMP/android-ndk-r29"
 
       - name: Carry over pinned librg.so from the existing 24.22.1 prebuilt
         run: |
