@@ -91,6 +91,11 @@
 
 ## 打包、发布与多会话集成
 
+**构建产物选择必须显式、确定，禁止用 `find -name 'libnode.so*' | head -1` 这类通配符赌文件系统顺序。**
+- CI run `49559164965` 编译 5984/5984 步成功后，`llvm-strip` 在 GitHub arm64 runner 上选到链接器生成的文本 `out/Release/lib/libnode.so.TOC` 而失败（本机 OrbStack 先命中真正的 `libnode.so`，因此本地全绿）。`native/build.sh` 改为显式 `out/Release/lib/libnode.so`，fallback 仅匹配精确 `libnode.so` 并 `LC_ALL=C sort`；回归守卫 `js/test/native-build-selection.test.mjs`。
+- Seen 1× (2026-12-16).
+
+**构建正式发布 APK 与 `update/latest.json` 时，`-Pdsh.engineOut` 必指向纯净输出目录，严禁夹带 `engine-build` 等构建中间产物，且必经 `make-update-manifest.py --expect-signer` 校验。**
 **构建正式发布 APK 与 `update/latest.json` 时，`-Pdsh.engineOut` 必指向纯净输出目录，严禁夹带 `engine-build` 等构建中间产物，且必经 `make-update-manifest.py --expect-signer` 校验。**
 - `v0.3.9` 首次发布（`503ed3e`、`e070891`）误把构建中间目录打进 APK，被迫重编并重推 `update/latest.json`（`2161b5f`）。
 - Seen 1× (2026-11-03).

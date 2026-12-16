@@ -130,8 +130,15 @@ stage_node() {
       --ninja
   fi
   ninja -C out/Release -j "$JOBS" libnode
-  local so; so="$(find out/Release -maxdepth 2 -name 'libnode.so*' -type f | head -1)"
+  # Select the linked shared object explicitly. `find -name 'libnode.so*' | head -1`
+  # is filesystem-order dependent: some linkers also emit a text `libnode.so.TOC`
+  # next to `libnode.so`, and GitHub's runner picked the TOC first (llvm-strip failed).
+  local so="out/Release/lib/libnode.so"
+  if [ ! -f "$so" ]; then
+    so="$(find out/Release -maxdepth 2 -type f -name 'libnode.so' | LC_ALL=C sort | head -1)"
+  fi
   [ -n "$so" ] || { echo "libnode.so not produced" >&2; exit 1; }
+  [ -f "$so" ] || { echo "libnode.so not produced at $so" >&2; exit 1; }
   mkdir -p "$OUT/../symbols" && cp "$so" "$OUT/../symbols/libnode.so"
   llvm-strip --strip-unneeded -o "$OUT/libnode.so" "$so"
   cp "$SYSROOT/usr/lib/$TRIPLE/libc++_shared.so" "$OUT/libc++_shared.so"
